@@ -4,18 +4,17 @@
 // Without it, every mutating control renders disabled with the
 // reason - same honesty rule as before, now with a real unlock.
 //
-// Add-share dialog per the sources sheet: name, SMB/NFS, host,
-// path, credentials (Guest / User + password - the password itself
-// NEVER has a field here; the plugin asks through the framework
-// prompt card), advanced options. Key-file credentials wait for
-// the vault key flow and say so.
+// Add-share dialog: name, SMB/NFS, host, path, credentials
+// (Guest / User + password on the same dialog), advanced options.
+// The secret rides network.share.add and is vaulted by the plugin.
+// Key-file credentials wait for the vault key flow and say so.
 
 import { useMemo, useState } from "preact/hooks";
 import {
-  AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
-  Check,
+  Eye,
+  EyeOff,
   HardDrive,
   Library,
   Pencil,
@@ -24,81 +23,39 @@ import {
   RotateCw,
   X
 } from "lucide-preact";
-import type { JSX } from "preact";
-import { useResponderGranted, reauthPromptResponder } from "../prompts/usePromptResponder";
 import {
-  hasNetworkAdmin,
+  reauthPromptResponder,
+  usePromptListed
+} from "../prompts/usePromptResponder";
+import { HeartbeatPanel } from "../../app/components/HeartbeatPanel";
+import { canStartShareAdd } from "./share-add-gate";
+import { sourcesHeartbeat } from "./share-state-live";
+import {
   useDiscoveredNas,
   useNetworkShares,
   type AddSharePayload,
-  type EditSharePayload,
   type ShareItem
 } from "./useNetworkShares";
-import type { ShareEventKind } from "./share-decoders";
-import { friendlyVerbError } from "./friendly-error";
+import { friendlyShareError } from "./friendly-error";
+import { isShareBusyReason } from "./share-busy";
+import {
+  SHARES_PLUGIN_ID,
+  diffShareEdits,
+  passwordKeyForEdit,
+  shareCredentialKey
+} from "./share-edit";
+import { credentialPut } from "../credentials/credential-ops";
+import { tryUseFrameworkTransport } from "../../runtime/framework-transport";
 import { KebabMenu } from "../../components/KebabMenu";
 import { ConfirmDialog, Modal } from "../../components/dialogs";
 import { PairDeviceFlow } from "../pairing/PairDeviceFlow";
+import { isPairRequired, isHouseholdLocked } from "../../runtime/authz-classify";
+import { useHouseholdModal } from "../household/HouseholdModalHost";
 import { t } from "../../runtime/i18n";
 import { useLocale } from "../../runtime/use-locale";
 
 function stateKey(state: ShareItem["state"]): string {
   return `sources.state.${state}`;
-}
-
-/** A verb refusal that pairing (a network_admin bearer) would resolve.
- *  We branch on the framework's structured subclass when present, and
- *  fall back to the shared auth-refusal vocabulary the network page uses. */
-function isAuthRefusal(r: { message?: string; subclass?: string }): boolean {
-  if (r.subclass === "step_up_required" || r.subclass === "pair_expired") {
-    return true;
-  }
-  return /step.?up|scope|permission|denied|unauthori|not.?hold|network_admin|pair/i.test(
-    r.message ?? ""
-  );
-}
-
-/** Reduce a full form payload to the fields that actually changed vs the
- *  existing share, so network.share.edit only touches what the operator
- *  altered (credentials are only re-sent when kind/username/domain change,
- *  so an unrelated edit never re-prompts for the password). */
-function diffShareEdits(share: ShareItem, next: AddSharePayload): EditSharePayload {
-  const edits: EditSharePayload = {};
-  if (next.alias !== share.alias) edits.alias = next.alias;
-  if (next.fstype !== share.fstype) edits.fstype = next.fstype;
-  if (next.host !== share.host) edits.host = next.host;
-  if (next.path !== share.path) edits.path = next.path;
-  const nextAdvanced = next.advanced_options ?? "";
-  if (nextAdvanced !== share.advancedOptions) edits.advanced_options = nextAdvanced;
-  const c = next.credentials;
-  const credChanged =
-    c.kind !== share.credentialsKind ||
-    (c.kind === "user_password" &&
-      (c.username !== (share.username ?? "") ||
-        (c.domain ?? "") !== (share.domain ?? "")));
-  if (credChanged) edits.credentials = c;
-  return edits;
-}
-
-function eventIcon(kind: ShareEventKind): JSX.Element {
-  if (kind === "mounted") return <Check size={14} />;
-  if (kind === "unmounted") return <ArrowDownToLine size={14} />;
-  return <AlertTriangle size={14} />;
-}
-
-function eventLabelKey(kind: ShareEventKind): string {
-  return `sources.event.${kind}`;
-}
-
-/** Locale-aware coarse relative time (snapshot; re-renders on new events). */
-function relTime(atMs: number): string {
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
-  const diffS = Math.round((atMs - Date.now()) / 1000);
-  const abs = Math.abs(diffS);
-  if (abs < 60) return rtf.format(diffS, "second");
-  if (abs < 3600) return rtf.format(Math.round(diffS / 60), "minute");
-  if (abs < 86400) return rtf.format(Math.round(diffS / 3600), "hour");
-  return rtf.format(Math.round(diffS / 86400), "day");
 }
 
 type SourcesDialog =
@@ -107,12 +64,16 @@ type SourcesDialog =
       kind: "add";
       prefillHost?: string;
       prefillPath?: string;
+      prefillFstype?: "cifs" | "nfs";
       /** Advertised shares of the discovered device - renders the
        *  picker (Volumio-style) instead of a blank path field. */
       availableShares?: string[];
     }
   | { kind: "edit"; share: ShareItem }
-  | { kind: "remove"; share: ShareItem };
+  | { kind: "remove"; share: ShareItem }
+  /** The USB two-step: a busy Disconnect offers Force as a second,
+   *  explicit press. Never opened by the first press. */
+  | { kind: "force"; share: ShareItem };
 
 export function SourcesSurface({
   onOpenInLibrary
@@ -123,24 +84,34 @@ export function SourcesSurface({
   useLocale();
   const shares = useNetworkShares();
   const discovery = useDiscoveredNas();
-  const admin = hasNetworkAdmin();
-  // Adding a credentialed share raises a password prompt, and only the
-  // session holding the responder role can RENDER it; without it the
-  // framework would hold the mutation open for an answer this browser
-  // can never show (root-caused live 2026-07-20). So the responder guard
-  // stays ONLY on the credential-entry controls (add) - never on
-  // mount/unmount/remove/refresh, and never as the network_admin dead-end
-  // it used to be. network_admin is handled on-screen by pairing instead.
-  const canPrompt = useResponderGranted();
+  // The shared page socket carries credential_put for a password typed
+  // on Edit (the same path the file-sharing surface stocks an SMB user
+  // on); it elevates through the operator-password card when
+  // write:credentials asks for it.
+  const fwTransport = tryUseFrameworkTransport();
+  // A user+password Add types the secret on this dialog; it rides
+  // network.share.add and the plugin vaults it, then mounts. Edit
+  // stocks a typed password through credential_put first (see runEdit).
+  // Household model: adding / managing a share is admitted on LAN-trust and
+  // gated by the household policy, NOT by a client-side network_admin
+  // pre-flight. We no longer pre-flight Pair (open the form; the dispatch
+  // decides). A genuine pair-ceremony refusal still offers Pair below; a
+  // household lock after the page is up (a spent override sitting, or a
+  // policy that still locks the verb) paints the one household line and
+  // opens the one household door - the entry gate stays the lock on entry;
+  // the credential prompt for a credentialed SMB add remains a separate
+  // responder concern.
   const [dialog, setDialog] = useState<SourcesDialog>(null);
   const [feedback, setFeedback] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
-  // Set when a mutation is refused for want of network_admin (or a stale
-  // bearer). We never DISABLE the controls for this - that was the
-  // dead-end tooltip the operator hit before. Instead we surface the
-  // on-screen "Pair this device" path, exactly like the network page.
+  // Set only on a pair-ceremony refusal. Controls stay enabled.
+  // Household lock is a different flag; it never opens Pair.
   const [authRefused, setAuthRefused] = useState(false);
+  // The one household door (null without a host, e.g. designer / tests:
+  // then the line alone says what happened).
+  const household = useHouseholdModal();
+  const promptListed = usePromptListed();
 
   const configured = shares.items ?? [];
   const found = discovery.state?.nas ?? [];
@@ -158,34 +129,162 @@ export function SourcesSurface({
     const r = await op();
     setBusy(false);
     if (!r.ok) {
-      if (isAuthRefusal(r)) {
-        // Elevation is handled by the inline pair notice - never dump a
-        // raw scope/permission chain to the operator.
+      if (isPairRequired(r)) {
         setAuthRefused(true);
         setFeedback("");
+      } else if (isHouseholdLocked(r)) {
+        // Locked, not idle: the household line, and the door that can
+        // resolve it. Never Pair.
+        setAuthRefused(false);
+        setFeedback(t("household.locked.body"));
+        if (household !== null) household.open();
       } else {
-        setFeedback(friendlyVerbError(r.message));
+        setFeedback(friendlyShareError(r.message));
       }
     } else {
       setAuthRefused(false);
     }
   };
 
-  // network_admin is granted by pairing this device. When the session
-  // hasn't paired (or a verb just refused for scope), we offer the
-  // pairing ceremony ON this screen instead of dead-disabling the
-  // buttons - matching the network page. Pairing here re-handshakes in
-  // place (onPaired below), so admin AND the prompt responder light up
-  // without a reload and the operator stays on Sources.
-  const showAuthNotice = !admin || authRefused;
-  // The responder role (also pairing-granted) is what lets THIS browser
-  // render the framework's SMB password prompt. Only credential-entry
-  // controls (add a share) actually raise that prompt, so only those
-  // carry the guard - and the guidance is to pair, never a dead end.
-  const promptLockTitle = canPrompt ? undefined : t("sources.needsResponder");
+  // Disconnect is the USB two-step. The first press is the clean
+  // unmount: network.share.unmount with share_id only - the plugin
+  // releases MPD, then umounts. When the plugin refuses because the
+  // share is still in use, the page line says so in one sentence and
+  // the Force confirm opens. Confirm is the second press: the same verb
+  // with the force flag set, a real lazy detach on the plugin side. A
+  // Force the plugin refuses paints the sentence and opens nothing more.
+  // Holders, ids and the subprocess line never reach this surface.
+  const runUnmount = async (share: ShareItem, force = false): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
+    setFeedback("");
+    const r = await shares.unmount(share.shareId, force ? { force: true } : {});
+    setBusy(false);
+    if (r.ok) {
+      setAuthRefused(false);
+      return;
+    }
+    if (isPairRequired(r)) {
+      setAuthRefused(true);
+      setFeedback("");
+      return;
+    }
+    if (isHouseholdLocked(r)) {
+      setAuthRefused(false);
+      setFeedback(t("household.locked.body"));
+      if (household !== null) household.open();
+      return;
+    }
+    setFeedback(friendlyShareError(r.message));
+    if (!force && isShareBusyReason(r.message)) {
+      setDialog({ kind: "force", share });
+    }
+  };
+
+  // Edit. The field changes ride network.share.edit as a partial. A
+  // password typed on the Edit dialog is stocked FIRST, in the device
+  // vault under the key the record carries after the edit, through the
+  // framework's credential_put - never inside the edit payload, which the
+  // plugin would drop in silence. Then the edit. Then a share that is
+  // not Connected is connected, so the new secret is the one in use. A
+  // Connected share keeps its live session; the new secret takes effect
+  // on its next connect - Disconnect and Connect are the operator's
+  // gestures, never a surprise unmount.
+  const runEdit = async (share: ShareItem, payload: AddSharePayload): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
+    setFeedback("");
+    const edits = diffShareEdits(share, payload);
+    const secret =
+      payload.credentials.kind === "user_password" && payload.password !== undefined
+        ? payload.password
+        : "";
+    if (secret.length > 0) {
+      if (fwTransport === null) {
+        setBusy(false);
+        setFeedback(t("sources.notConnected"));
+        return;
+      }
+      const key = passwordKeyForEdit(share, edits, payload.alias);
+      const put = await credentialPut(fwTransport, {
+        pluginId: SHARES_PLUGIN_ID,
+        key,
+        value: secret,
+        displayName: `network.shares SMB credential - ${key}`,
+        uninstallPolicy: "preserve_for_reinstall"
+      });
+      if (!put.ok) {
+        setBusy(false);
+        const sub = (put.subclass ?? "").toLowerCase();
+        if (sub.includes("write_required") || sub.includes("write:cred")) {
+          setFeedback(t("smb.err.needOperatorPassword"));
+        } else if (sub.includes("vault")) {
+          setFeedback(t("smb.err.vaultUnavailable"));
+        } else {
+          setFeedback(friendlyShareError(put.message));
+        }
+        return;
+      }
+    }
+    if (Object.keys(edits).length > 0) {
+      const r = await shares.edit(share.shareId, edits);
+      if (!r.ok) {
+        setBusy(false);
+        if (isPairRequired(r)) {
+          setAuthRefused(true);
+          setFeedback("");
+          return;
+        }
+        if (isHouseholdLocked(r)) {
+          setAuthRefused(false);
+          setFeedback(t("household.locked.body"));
+          if (household !== null) household.open();
+          return;
+        }
+        setFeedback(friendlyShareError(r.message));
+        return;
+      }
+    }
+    if (secret.length > 0 && share.state !== "mounted") {
+      const m = await shares.mount(share.shareId);
+      if (!m.ok) {
+        setBusy(false);
+        setFeedback(friendlyShareError(m.message));
+        return;
+      }
+    }
+    setBusy(false);
+    setAuthRefused(false);
+  };
+
+  // Pair is offered ONLY on a genuine pair-ceremony refusal (authRefused),
+  // never pre-flighted from session state. Pairing re-handshakes the bearer
+  // in place; it is not the gate for LAN-trust settings under the household
+  // model.
+  const showAuthNotice = authRefused;
+  const beat = sourcesHeartbeat(busy, shares.items);
+  // The password card is the wait. A working scrim on top of it
+  // is how the operator never sees the ask.
 
   return (
     <section className="card feature-surface sources-surface">
+      {beat !== null && !promptListed ? (
+        <HeartbeatPanel
+          visible
+          scrim
+          mode="working"
+          headline={
+            beat.kind === "mounting"
+              ? t("sources.heartbeat.connecting", { alias: beat.alias })
+              : t("sources.heartbeat.working")
+          }
+          sublabel={
+            beat.kind === "mounting"
+              ? t("sources.heartbeat.connectingDetail")
+              : t("sources.heartbeat.workingDetail")
+          }
+        />
+      ) : null}
       <div className="feature-head">
         <div>
           <h3>{t("sources.title")}</h3>
@@ -193,12 +292,11 @@ export function SourcesSurface({
         </div>
         <button
           type="button"
-          className="sources-refresh"
-          disabled={busy || !canPrompt}
-          title={promptLockTitle}
+          className="sources-add"
+          disabled={busy}
           onClick={() => setDialog({ kind: "add" })}
         >
-          <Plus size={13} />
+          <Plus size={16} />
           <span>{t("sources.addShare")}</span>
         </button>
       </div>
@@ -247,7 +345,9 @@ export function SourcesSurface({
                   ) : null}
                 </div>
                 {share.state === "failed" && share.reason !== null ? (
-                  <p className="source-card-error">{share.reason}</p>
+                  <p className="source-card-error">
+                    {friendlyShareError(share.reason)}
+                  </p>
                 ) : null}
               </div>
               <div className="source-card-actions">
@@ -260,11 +360,9 @@ export function SourcesSurface({
                       : t("sources.mount")
                   }
                   onClick={() =>
-                    void run(() =>
-                      share.state === "mounted"
-                        ? shares.unmount(share.shareId)
-                        : shares.mount(share.shareId)
-                    )
+                    share.state === "mounted"
+                      ? void runUnmount(share)
+                      : void run(() => shares.mount(share.shareId))
                   }
                 >
                   {share.state === "mounted" ? (
@@ -308,50 +406,6 @@ export function SourcesSurface({
         </div>
       )}
 
-      {shares.events.length > 0 ? (
-        <>
-          <p className="nav-group-title sources-section-title">{t("sources.activity")}</p>
-          <ul className="sources-activity">
-            {shares.events
-              .slice()
-              .reverse()
-              .slice(0, 12)
-              .map((ev, i) => {
-                const share = configured.find((s) => s.shareId === ev.shareId);
-                const failed =
-                  ev.kind === "mount_failed" || ev.kind === "unmount_failed";
-                return (
-                  <li
-                    key={`${ev.atMs}-${ev.shareId}-${i}`}
-                    className={
-                      failed
-                        ? "sources-activity-item sources-activity-failed"
-                        : "sources-activity-item"
-                    }
-                  >
-                    <span className="sources-activity-icon" aria-hidden>
-                      {eventIcon(ev.kind)}
-                    </span>
-                    <div className="sources-activity-body">
-                      <span className="sources-activity-line">
-                        <strong>{share?.alias ?? ev.shareId}</strong>{" "}
-                        {t(eventLabelKey(ev.kind) as never)}
-                        {ev.negotiatedVersion !== null
-                          ? ` (${ev.negotiatedVersion})`
-                          : ""}
-                      </span>
-                      {failed && ev.detail !== null ? (
-                        <span className="sources-activity-detail">{ev.detail}</span>
-                      ) : null}
-                    </div>
-                    <span className="sources-activity-time">{relTime(ev.atMs)}</span>
-                  </li>
-                );
-              })}
-          </ul>
-        </>
-      ) : null}
-
       <div className="sources-section-head">
         <p className="nav-group-title sources-section-title">{t("sources.discover")}</p>
         <button
@@ -389,8 +443,11 @@ export function SourcesSurface({
                   <p className="source-card-sub">
                     {already ? t("sources.alreadyAdded") : nas.host}
                   </p>
-                  {!already && (nas.dialect !== null || nas.shares.length > 0) ? (
+                  {!already && (nas.fstype === "nfs" || nas.dialect !== null || nas.shares.length > 0) ? (
                     <div className="source-card-chips">
+                      {nas.fstype === "nfs" ? (
+                        <span className="source-chip">NFS</span>
+                      ) : null}
                       {nas.dialect !== null ? (
                         <span className="source-chip">{nas.dialect}</span>
                       ) : null}
@@ -409,13 +466,17 @@ export function SourcesSurface({
                   <div className="source-card-actions">
                     <button
                       type="button"
-                      disabled={busy || !canPrompt}
-                      title={promptLockTitle}
+                      disabled={busy}
                       aria-label={t("sources.add")}
                       onClick={() =>
                         setDialog({
                           kind: "add",
                           prefillHost: nas.host,
+                          prefillFstype: nas.fstype,
+                          prefillPath:
+                            nas.fstype === "nfs" && nas.shares.length === 1
+                              ? nas.shares[0]
+                              : undefined,
                           availableShares: nas.shares
                         })
                       }
@@ -434,6 +495,7 @@ export function SourcesSurface({
         <AddShareDialog
           prefillHost={dialog.prefillHost}
           prefillPath={dialog.prefillPath}
+          prefillFstype={dialog.prefillFstype}
           availableShares={dialog.availableShares}
           onCancel={() => setDialog(null)}
           onSubmit={(payload) => {
@@ -449,7 +511,7 @@ export function SourcesSurface({
           onSubmit={(payload) => {
             const share = dialog.share;
             setDialog(null);
-            void run(() => shares.edit(share.shareId, diffShareEdits(share, payload)));
+            void runEdit(share, payload);
           }}
         />
       ) : null}
@@ -464,6 +526,20 @@ export function SourcesSurface({
             const id = dialog.share.shareId;
             setDialog(null);
             void run(() => shares.remove(id));
+          }}
+        />
+      ) : null}
+      {dialog?.kind === "force" ? (
+        <ConfirmDialog
+          title={t("sources.force.title", { alias: dialog.share.alias })}
+          message={t("sources.force.message")}
+          confirmLabel={t("sources.force.confirm")}
+          destructive
+          onCancel={() => setDialog(null)}
+          onConfirm={() => {
+            const share = dialog.share;
+            setDialog(null);
+            void runUnmount(share, true);
           }}
         />
       ) : null}
@@ -492,6 +568,7 @@ function AddShareDialog({
   editShare,
   prefillHost,
   prefillPath,
+  prefillFstype,
   availableShares,
   onCancel,
   onSubmit
@@ -501,6 +578,7 @@ function AddShareDialog({
   editShare?: ShareItem;
   prefillHost?: string;
   prefillPath?: string;
+  prefillFstype?: "cifs" | "nfs";
   availableShares?: string[];
   onCancel: () => void;
   onSubmit: (payload: AddSharePayload) => void;
@@ -508,7 +586,7 @@ function AddShareDialog({
   useLocale();
   const [alias, setAlias] = useState(editShare?.alias ?? "");
   const [fstype, setFstype] = useState<"cifs" | "nfs">(
-    editShare?.fstype === "nfs" ? "nfs" : "cifs"
+    editShare?.fstype === "nfs" || prefillFstype === "nfs" ? "nfs" : "cifs"
   );
   const [host, setHost] = useState(editShare?.host ?? prefillHost ?? "");
   const [path, setPath] = useState(editShare?.path ?? prefillPath ?? "");
@@ -517,13 +595,20 @@ function AddShareDialog({
     editShare?.credentialsKind === "user_password" ? "user_password" : "guest"
   );
   const [username, setUsername] = useState(editShare?.username ?? "");
+  const [password, setPassword] = useState("");
+  const [reveal, setReveal] = useState(false);
   const [domain, setDomain] = useState(editShare?.domain ?? "");
   const [advanced, setAdvanced] = useState(editShare?.advancedOptions ?? "");
   const valid =
     alias.trim().length > 0 &&
     host.trim().length > 0 &&
     path.trim().length > 0 &&
-    (credKind === "guest" || username.trim().length > 0);
+    (credKind === "guest" ||
+      (username.trim().length > 0 &&
+        (editShare !== undefined || password.length > 0)));
+  // Valid form starts. User+password Add requires the secret on
+  // this dialog. Edit may reuse the vaulted secret.
+  const canStart = canStartShareAdd({ valid, credKind });
   return (
     <Modal
       title={editShare ? t("sources.editShare", { alias: editShare.alias }) : t("sources.addShare")}
@@ -533,12 +618,11 @@ function AddShareDialog({
         className="evo-modal-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!valid) return;
-          // Vault key derived from the alias - the vault entry the
-          // plugin resolves the password from. Stocking that entry
-          // is the framework's promised prompt flow (not yet
-          // implemented plugin-side; vault-miss renders on the card).
-          const slug = alias.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+          if (!canStart) return;
+          // Vault key derived from the alias (one definition, shared
+          // with the Edit path). On Add the password rides the verb;
+          // never on argv; the plugin vaults it and mounts. On Edit the
+          // surface stocks it first and the edit carries no secret.
           onSubmit({
             alias: alias.trim(),
             fstype,
@@ -550,11 +634,14 @@ function AddShareDialog({
                 : {
                     kind: "user_password",
                     username: username.trim(),
-                    credential_key: `share.${slug}`,
+                    credential_key: shareCredentialKey(alias),
                     ...(domain.trim().length > 0
                       ? { domain: domain.trim() }
                       : {})
                   },
+            ...(credKind === "user_password" && password.length > 0
+              ? { password }
+              : {}),
             ...(advanced.trim().length > 0
               ? { advanced_options: advanced.trim() }
               : {})
@@ -674,6 +761,28 @@ function AddShareDialog({
               />
             </label>
             <label className="evo-modal-label">
+              {t("sources.form.password")}
+              <span className="password-field">
+                <input
+                  className="evo-modal-input"
+                  type={reveal ? "text" : "password"}
+                  autocomplete="new-password"
+                  placeholder={editShare ? t("sources.form.passwordKeep") : undefined}
+                  value={password}
+                  onInput={(e) => setPassword((e.currentTarget as HTMLInputElement).value)}
+                />
+                <button
+                  type="button"
+                  className="password-reveal-button"
+                  aria-label={reveal ? t("password.hide") : t("password.show")}
+                  aria-pressed={reveal}
+                  onClick={() => setReveal((r) => !r)}
+                >
+                  {reveal ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </span>
+            </label>
+            <label className="evo-modal-label">
               {t("sources.form.domain")}
               <input
                 className="evo-modal-input"
@@ -684,7 +793,6 @@ function AddShareDialog({
                 onInput={(e) => setDomain((e.currentTarget as HTMLInputElement).value)}
               />
             </label>
-            <p className="evo-modal-hint">{t("sources.form.passwordViaPrompt")}</p>
           </>
         ) : null}
         <label className="evo-modal-label">
@@ -692,7 +800,10 @@ function AddShareDialog({
           <input
             className="evo-modal-input"
             type="text"
-            placeholder="vers=3.1.1,noserverino"
+            // One field for CIFS and NFS: the hint must not be a CIFS
+            // dialect recipe an NFS operator would copy into a mount that
+            // cannot work. Extra mount options only; no vers= default.
+            placeholder={t("sources.form.advancedHint")}
             value={advanced}
             onInput={(e) => setAdvanced((e.currentTarget as HTMLInputElement).value)}
           />
@@ -708,7 +819,7 @@ function AddShareDialog({
           <button
             type="submit"
             className="evo-modal-button evo-modal-button-primary"
-            disabled={!valid}
+            disabled={!canStart}
           >
             {editShare ? t("sources.form.save") : t("sources.form.addAndMount")}
           </button>

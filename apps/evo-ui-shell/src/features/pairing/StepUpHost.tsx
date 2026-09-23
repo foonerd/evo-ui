@@ -1,11 +1,10 @@
 // StepUpHost - THE single operator-password card for the whole app.
 // Mounted once at the app root. It installs a bridge into the WS
-// transport (setStepUpBridge); any dispatch that hits an elevation
-// refusal (permission_denied / step_up_required) asks the bridge for a
+// transport (setStepUpBridge); any dispatch that classifyAuthz names
+// elevate (subclass === step_up_required only) asks the bridge for a
 // token, which raises THIS card, verifies the operator password, and
 // hands the token back so the transport retries. One card, one in-
-// memory token cache, every surface - the per-surface step-up gates are
-// retired in favour of this.
+// memory token cache, every surface. Pair is a different ceremony.
 //
 // The token is held in memory only (never persisted), reused across the
 // operator's sitting, and cleared by the transport when a retry shows it
@@ -22,52 +21,61 @@ import { stepUpVerify, retryAfterMinutes } from "../../runtime/session-trust";
 import { storedBearer } from "../../runtime/bearer";
 import { t } from "../../runtime/i18n";
 import { useLocale } from "../../runtime/use-locale";
-
-interface Pending {
-  resolve: (token: string | null) => void;
-}
+import { createStepUpAcquireLane } from "./step-up-acquire-lane";
 
 export function StepUpHost(): JSX.Element | null {
   useLocale();
-  const [pending, setPending] = useState<Pending | null>(null);
+  const [open, setOpen] = useState(false);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const tokenRef = useRef<string | null>(null);
-  const pendingRef = useRef<Pending | null>(null);
-  pendingRef.current = pending;
+  const laneRef = useRef(createStepUpAcquireLane());
+  const listenersRef = useRef(new Set<(token: string | null) => void>());
 
   useEffect(() => {
+    const notify = (token: string | null): void => {
+      listenersRef.current.forEach((listener) => listener(token));
+    };
+    const lane = laneRef.current;
     const bridge: StepUpBridge = {
       getToken: () => tokenRef.current,
       setToken: (token) => {
         tokenRef.current = token;
+        notify(token);
       },
       acquire: () =>
         new Promise<string | null>((resolve) => {
-          setPassword("");
-          setError(null);
-          setPending({ resolve });
-        })
+          if (lane.enqueue(resolve)) {
+            setPassword("");
+            setError(null);
+            setOpen(true);
+          }
+        }),
+      subscribe: (listener) => {
+        listenersRef.current.add(listener);
+        listener(tokenRef.current);
+        return () => {
+          listenersRef.current.delete(listener);
+        };
+      }
     };
     setStepUpBridge(bridge);
     return () => {
       setStepUpBridge(null);
       // Resolve any card left open on unmount as a cancel so no caller
       // hangs on the parked promise.
-      if (pendingRef.current !== null) pendingRef.current.resolve(null);
+      if (lane.open) lane.settle(null);
     };
   }, []);
 
   const cancel = (): void => {
-    const p = pendingRef.current;
-    setPending(null);
-    if (p !== null) p.resolve(null);
+    setOpen(false);
+    laneRef.current.settle(null);
   };
 
   const submit = async (): Promise<void> => {
-    const p = pendingRef.current;
-    if (p === null || password.length === 0) return;
+    if (!laneRef.current.open || password.length === 0) return;
     setBusy(true);
     setError(null);
     let verify = await stepUpVerify(password, storedBearer());
@@ -102,11 +110,11 @@ export function StepUpHost(): JSX.Element | null {
     }
     tokenRef.current = verify.value;
     setBusy(false);
-    setPending(null);
-    p.resolve(verify.value);
+    setOpen(false);
+    laneRef.current.settle(verify.value);
   };
 
-  if (pending === null) return null;
+  if (!open) return null;
   return (
     <StepUpConfirm
       icon={<KeyRound size={22} />}

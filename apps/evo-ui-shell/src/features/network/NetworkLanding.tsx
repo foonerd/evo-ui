@@ -6,9 +6,15 @@
 // Data notes: per-interface IP comes from the supervisor device table's
 // `ip4` when present (framework follow-up); until then we fall back to
 // static-from-intent, then the default-route IP for the active uplink,
-// then a dash. The AP address is the fixed NM shared subnet gateway.
+// then a dash. The AP tile shows a name + address ONLY from the live
+// hotspot row in the table - the connected row whose connection is the
+// hotspot profile or whose address is shared, whatever the interface is
+// called; with no such row it reads Off - never a fabricated gateway or
+// ap0 (hotspot_enabled is intent, not liveness).
+// The Wi-Fi tile sets that row aside before it chooses the station, so a
+// radio that is the access point is never painted as the home network.
 
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import {
   Wifi,
@@ -26,6 +32,16 @@ import { EvoSelect } from "../../components/EvoSelect";
 import { t } from "../../runtime/i18n";
 import { useLocale } from "../../runtime/use-locale";
 import { useNetworkLink } from "./useNetworkLink";
+import { NETWORK_STATUS_GRACE_MS, statusPaint } from "./network-status-bound";
+import {
+  apDisplayName,
+  findHotspotRow,
+  findStationRow,
+  hotspotConnectionName,
+  isVirtualApIfname,
+  radioMode,
+  stationRadioIfnames
+} from "./network-radio-modes";
 import {
   bandLabel,
   deviceConnected,
@@ -36,8 +52,6 @@ import {
 import { PairDeviceFlow } from "../pairing/PairDeviceFlow";
 import { CaptivePortal } from "./CaptivePortal";
 import { HeartbeatMark } from "../../components/HeartbeatMark";
-
-const AP_GATEWAY = "10.42.0.1";
 
 type Link = ReturnType<typeof useNetworkLink>;
 type Popup =
@@ -161,11 +175,33 @@ export function NetworkLanding(): JSX.Element {
   const dt = link.deviceTable;
   // network.nm.status carries every interface's IP + state. When it hasn't
   // answered yet (empty table - e.g. the verb is blocked during NM churn),
-  // show "Checking" rather than falsely asserting Disconnected with no IP.
+  // show "Checking" rather than falsely asserting Disconnected with no IP -
+  // but only inside a short grace. Past it an empty table is an honest
+  // "status unavailable" (or the Pair CTA when the classifier said pair),
+  // never an indefinite Checking. The quiet poll keeps re-asking; when the
+  // read answers the table fills and the grace resets.
   const dtLoaded = dt.length > 0;
+  const [checkTimedOut, setCheckTimedOut] = useState(false);
+  useEffect(() => {
+    if (dtLoaded) {
+      setCheckTimedOut(false);
+      return undefined;
+    }
+    const id = window.setTimeout(
+      () => setCheckTimedOut(true),
+      NETWORK_STATUS_GRACE_MS
+    );
+    return () => window.clearTimeout(id);
+  }, [dtLoaded]);
   const ethRow = dt.find((d) => /ethernet/i.test(d.kind ?? "") || /^(eth|en)/i.test(d.ifname));
-  const wifiRow = dt.find((d) => d.ifname === intent.wifi.ifname || (/wifi|wireless/i.test(d.kind ?? "") && !/^ap/i.test(d.ifname)));
-  const apRow = dt.find((d) => /^ap/i.test(d.ifname));
+  // The access point is the connected row whose connection is the hotspot
+  // profile or whose address is shared - by role, whatever the interface
+  // is called. The station is chosen from what is left.
+  const hotspotName = hotspotConnectionName(intent.fallback.hotspot_connection_name);
+  const apRow = findHotspotRow(dt, hotspotName);
+  const wifiRow = findStationRow(dt, intent.wifi.ifname, hotspotName);
+  // What this radio can do, in the hardware's terms; "unknown" says nothing.
+  const mode = radioMode(link.devices);
 
   const ethConnected = deviceConnected(ethRow?.state ?? null);
   const wifiConnected = deviceConnected(wifiRow?.state ?? null);
@@ -199,13 +235,37 @@ export function NetworkLanding(): JSX.Element {
   const savedSsid = intent.wifi.sta_ssid.trim();
   const wifiSsid = liveSsid || savedSsid;
   const hasWifi = wifiConnected || savedSsid.length > 0;
+  // hotspot_enabled is INTENT - it drives the kebab (enable/disable) only.
+  // The card body must reflect the genuinely LIVE hotspot row from the
+  // supervisor table, never intent, so intent alone can't paint a running
+  // AP with a fabricated 10.42.0.1. No live hotspot row -> Off, no IP.
+  // The name is the beacon SSID the device reports for that row, then the
+  // saved name, then Unnamed. A station-only radio offers no access point.
   const apEnabled = intent.fallback.hotspot_enabled;
-  const apName = intent.wifi.ap_ssid.trim();
-  const apIp = ipOnly(apRow?.ip4 ?? AP_GATEWAY) ?? AP_GATEWAY;
+  const apLive = apRow !== null;
+  const apName = apDisplayName(apRow, intent.wifi.ap_ssid);
+  const apLiveIp = apRow !== null ? ipOnly(apRow.ip4 ?? null) : null;
+  const apOffered = mode !== "station-only";
 
   const close = (): void => setPopup(null);
 
-  const authError = link.error !== null && /step.?up|scope|permission|denied|unauthori|not.hold/i.test(link.error);
+  // authNeeded is the pair ceremony only (pair_expired /
+  // pair_unknown / pair_wrong_code). A household lock is the
+  // banner, not this prompt. Every other error is an honest fault.
+  const authError = link.authNeeded;
+
+  // One paint decision for the empty-table state (see network-status-bound).
+  // Inside the grace the tiles say "Checking"; past it, "Unknown" plus the
+  // honest notice below - or the Pair CTA above when the classifier said pair.
+  const paint = statusPaint({
+    loaded: dtLoaded,
+    timedOut: checkTimedOut,
+    pair: authError
+  });
+  const emptyLabel =
+    paint === "checking"
+      ? t("settings.network.checking")
+      : t("settings.network.statusUnknown");
 
   return (
     <>
@@ -214,6 +274,31 @@ export function NetworkLanding(): JSX.Element {
           <span>{t("settings.network.authNeeded")}</span>
           <button type="button" className="settings-link-button" onClick={() => setPairOpen(true)}>
             {t("settings.network.pairToManage")}
+          </button>
+        </div>
+      ) : null}
+
+      {!authError && link.error !== null ? (
+        // A raw error pinned on the page must still carry the way out:
+        // the same operator refresh the unavailable notice offers. The
+        // non-quiet refresh clears link.error before it re-asks, so a
+        // player that has since answered comes back clean.
+        <div className="net-notice">
+          <span>{link.error}</span>
+          <button type="button" className="settings-link-button" onClick={() => void link.refresh()}>
+            {t("settings.network.tryAgain")}
+          </button>
+        </div>
+      ) : null}
+
+      {paint === "error" && link.error === null ? (
+        // The status read never answered inside the grace and nothing else
+        // explained it: say so, and offer the existing operator refresh (the
+        // same read the quiet poll re-asks - not a new wire op).
+        <div className="net-notice">
+          <span>{t("settings.network.statusUnavailable")}</span>
+          <button type="button" className="settings-link-button" onClick={() => void link.refresh()}>
+            {t("settings.network.tryAgain")}
           </button>
         </div>
       ) : null}
@@ -231,8 +316,8 @@ export function NetworkLanding(): JSX.Element {
               items={[{ text: t("settings.network.changeIp"), onClick: () => setPopup({ kind: "ethIp" }) }]}
             />
           </div>
-          <div className="net-tile-ip">{ethIp ?? (!dtLoaded ? t("settings.network.checking") : ethConnected ? t("settings.network.connected") : "—")}</div>
-          <div className="net-tile-sub">{(ethRow?.ifname ?? "eth0") + " · " + (!dtLoaded ? t("settings.network.checking") : ethConnected ? t("settings.network.connected") : t("settings.network.disconnected"))}</div>
+          <div className="net-tile-ip">{ethIp ?? (!dtLoaded ? emptyLabel : ethConnected ? t("settings.network.connected") : "—")}</div>
+          <div className="net-tile-sub">{t("settings.network.lan") + " · " + (!dtLoaded ? emptyLabel : ethConnected ? t("settings.network.connected") : t("settings.network.disconnected"))}</div>
         </div>
 
         <div className="net-tile">
@@ -259,38 +344,55 @@ export function NetworkLanding(): JSX.Element {
               ]}
             />
           </div>
-          <div className="net-tile-name">{!dtLoaded && !hasWifi ? t("settings.network.checking") : hasWifi ? wifiSsid : t("settings.network.notConnectedWifi")}</div>
-          <div className="net-tile-ip">{wifiIp ?? (!dtLoaded ? t("settings.network.checking") : wifiConnected ? t("settings.network.connected") : "—")}</div>
-          <div className="net-tile-sub">{intent.wifi.ifname + " · " + (!dtLoaded ? t("settings.network.checking") : wifiConnected ? t("settings.network.connected") : hasWifi ? t("settings.network.saved") : t("settings.network.disconnected"))}</div>
+          <div className="net-tile-name">{!dtLoaded && !hasWifi ? emptyLabel : hasWifi ? wifiSsid : t("settings.network.notConnectedWifi")}</div>
+          <div className="net-tile-ip">{wifiIp ?? (!dtLoaded ? emptyLabel : wifiConnected ? t("settings.network.connected") : "—")}</div>
+          <div className="net-tile-sub">{t("settings.network.wifi") + " · " + (!dtLoaded ? emptyLabel : wifiConnected ? t("settings.network.connected") : hasWifi ? t("settings.network.saved") : t("settings.network.disconnected"))}</div>
         </div>
 
         <div className="net-tile">
           <div className="net-tile-head">
             <Router size={20} className="net-tile-icon" />
             <span className="net-tile-title">{t("settings.network.accessPoint")}</span>
-            <Sticker label={apEnabled ? t("settings.network.enabled") : t("settings.network.disabled")} tone={apEnabled ? "accent" : "muted"} />
-            <Kebab
-              label={t("settings.network.accessPoint")}
-              items={
-                apEnabled
-                  ? [
-                      { icon: <Router size={16} />, text: t("settings.network.changeApName"), onClick: () => setPopup({ kind: "apEdit" }) },
-                      { text: t("settings.network.disableAp"), danger: true, onClick: () => setPopup({ kind: "apDisable" }) }
-                    ]
-                  : [{ icon: <Router size={16} />, text: t("settings.network.enableAp"), onClick: () => setPopup({ kind: "apEdit" }) }]
-              }
-            />
+            <Sticker label={apLive ? t("settings.network.enabled") : t("settings.network.apOff")} tone={apLive ? "accent" : "muted"} />
+            {apOffered ? (
+              <Kebab
+                label={t("settings.network.accessPoint")}
+                items={
+                  apEnabled
+                    ? [
+                        { icon: <Router size={16} />, text: t("settings.network.changeApName"), onClick: () => setPopup({ kind: "apEdit" }) },
+                        { text: t("settings.network.disableAp"), danger: true, onClick: () => setPopup({ kind: "apDisable" }) }
+                      ]
+                    : [{ icon: <Router size={16} />, text: t("settings.network.enableAp"), onClick: () => setPopup({ kind: "apEdit" }) }]
+                }
+              />
+            ) : null}
           </div>
-          <div className="net-tile-name">{apEnabled ? (apName || t("settings.network.unnamedAp")) : t("settings.network.apOff")}</div>
-          {apEnabled ? <div className="net-tile-ip">{apIp}</div> : null}
-          <div className="net-tile-sub">{(apRow?.ifname ?? "ap0") + " · " + (apEnabled ? t("settings.network.startsOnBoot") : t("settings.network.off"))}</div>
+          <div className="net-tile-name">
+            {apLive
+              ? (apName ?? t("settings.network.unnamedAp"))
+              : apOffered
+                ? t("settings.network.apOff")
+                : t("settings.network.apNotOffered")}
+          </div>
+          {apLiveIp !== null ? <div className="net-tile-ip">{apLiveIp}</div> : null}
+          {apLive ? (
+            <div className="net-tile-sub">{t("settings.network.hotspotIface") + " · " + t("settings.network.apActive")}</div>
+          ) : null}
+          {mode === "station-only" ? (
+            <div className="net-tile-sub">{t("settings.network.radioStationOnly")}</div>
+          ) : mode === "one-role" ? (
+            <div className="net-tile-sub">{t("settings.network.radioOneRole")}</div>
+          ) : mode === "both-at-once" ? (
+            <div className="net-tile-sub">{t("settings.network.radioBothAtOnce")}</div>
+          ) : null}
         </div>
 
         <AdvancedTile link={link} />
       </div>
 
       {popup !== null ? (
-        <PopupHost popup={popup} link={link} onClose={close} ethRow={ethRow} wifiRow={wifiRow} />
+        <PopupHost popup={popup} link={link} onClose={close} ethRow={ethRow} wifiRow={wifiRow ?? undefined} />
       ) : null}
       {pairOpen ? (
         <PairDeviceFlow
@@ -308,11 +410,16 @@ export function NetworkLanding(): JSX.Element {
 function AdvancedTile({ link }: { link: Link }): JSX.Element {
   const intent = link.intent;
   const rp = intent.radio_policy;
-  const radios = link.devices.filter((d) => !d.isVirtualAp).map((d) => d.ifname);
-  const physical = radios.length > 0 ? radios : [intent.wifi.ifname];
+  const radios = stationRadioIfnames(link.devices);
+  const physical =
+    radios.length > 0 ? radios : isVirtualApIfname(intent.wifi.ifname) ? ["wlan0"] : [intent.wifi.ifname];
+  const radioValue = physical.includes(intent.wifi.ifname) ? intent.wifi.ifname : physical[0];
+  const stationIntent = radioValue === intent.wifi.ifname
+    ? intent
+    : { ...intent, wifi: { ...intent.wifi, ifname: radioValue } };
 
   const applyRadio = (patch: Partial<NetworkIntent["radio_policy"]>): void => {
-    void link.saveAndApply({ ...intent, radio_policy: { ...rp, ...patch } });
+    void link.saveAndApply({ ...stationIntent, radio_policy: { ...rp, ...patch } });
   };
   const setBand = (which: "band_2ghz" | "band_5ghz" | "band_6ghz"): void => {
     applyRadio({ [which]: !rp[which] } as Partial<NetworkIntent["radio_policy"]>);
@@ -347,9 +454,9 @@ function AdvancedTile({ link }: { link: Link }): JSX.Element {
         <span>{t("settings.network.preferredRadio")}</span>
         <EvoSelect
           ariaLabel={t("settings.network.preferredRadio")}
-          value={intent.wifi.ifname}
+          value={radioValue}
           options={physical.map((r) => ({ value: r, label: r }))}
-          onChange={(v) => link.saveAndApply({ ...intent, wifi: { ...intent.wifi, ifname: v } })}
+          onChange={(v) => link.saveAndApply({ ...stationIntent, wifi: { ...stationIntent.wifi, ifname: v } })}
         />
       </div>
       <div className="net-adv-row">
@@ -370,7 +477,7 @@ function AdvancedTile({ link }: { link: Link }): JSX.Element {
           className={"net-toggle" + (intent.wifi.sta_mac_random ? " on" : "")}
           aria-pressed={intent.wifi.sta_mac_random}
           onClick={() =>
-            void link.saveAndApply({ ...intent, wifi: { ...intent.wifi, sta_mac_random: !intent.wifi.sta_mac_random } })
+            void link.saveAndApply({ ...stationIntent, wifi: { ...stationIntent.wifi, sta_mac_random: !stationIntent.wifi.sta_mac_random } })
           }
         >
           {intent.wifi.sta_mac_random ? t("settings.network.on") : t("settings.network.off")}

@@ -21,8 +21,14 @@
 
 import type { Transport } from "../sdk/transport";
 import type { CallOpts, SubscribeOpts, WireOpResult } from "../sdk/types";
-import { DEFAULT_OPEN_DEADLINE_MS } from "./deadline.ts";
+import { DEFAULT_OPEN_DEADLINE_MS, RECOVERY_OPEN_DEADLINE_MS } from "./deadline.ts";
 import { dispatchWithStepUp, type StepUpBridge } from "./step-up-dispatch.ts";
+import { liftErrorSubclass } from "./wire-error.ts";
+import {
+  handshakeBearer,
+  handshakeProtocols,
+  type BearerSource
+} from "./bearer-handshake.ts";
 
 // App-level operator-password bridge, installed once by StepUpHost.
 // Module-global so EVERY WsTransport instance (the shared socket and
@@ -32,6 +38,10 @@ import { dispatchWithStepUp, type StepUpBridge } from "./step-up-dispatch.ts";
 let stepUpBridge: StepUpBridge | null = null;
 export function setStepUpBridge(bridge: StepUpBridge | null): void {
   stepUpBridge = bridge;
+}
+
+export function getStepUpBridge(): StepUpBridge | null {
+  return stepUpBridge;
 }
 
 interface IncomingFrame {
@@ -80,7 +90,14 @@ type OutgoingFrame =
 /** Configuration for the WebSocket transport. */
 export interface WsTransportConfig {
   url?: string;
+  /** Fixed bearer snapshot. Prefer `bearerSource` for any socket that
+   *  outlives a pair / purge / kiosk remint: a snapshot is not the
+   *  handshake. */
   bearerToken?: string;
+  /** Live bearer source, read at EVERY handshake (first open and every
+   *  reconnect). `undefined` from the source = open anonymously. Wins
+   *  over `bearerToken` when both are given. */
+  bearerSource?: BearerSource;
   /** Reconnect backoff schedule in milliseconds. */
   backoffMs?: readonly number[];
   /** Hard deadline for a single WS open, in milliseconds. A stuck
@@ -89,6 +106,11 @@ export interface WsTransportConfig {
    *  layer can retry or the shell can degrade. Bounds the critical
    *  path "no matter what". Defaults to DEFAULT_OPEN_DEADLINE_MS. */
   openTimeoutMs?: number;
+  /** WS open budget for RECOVERY attempts - the transport's own
+   *  reconnect after a drop, and any caller driving connectRecovery()
+   *  after the critical budget is spent. Sized for a real handshake,
+   *  never used on first paint. Defaults to RECOVERY_OPEN_DEADLINE_MS. */
+  recoveryOpenTimeoutMs?: number;
 }
 
 const DEFAULT_BACKOFF: readonly number[] = [500, 1000, 2000, 5000, 10_000];
@@ -145,8 +167,10 @@ function isKeepaliveEvent(event: unknown): boolean {
 export class WsTransport implements Transport {
   private readonly url: string;
   private bearerToken: string | undefined;
+  private bearerSource: BearerSource | undefined;
   private readonly backoffMs: readonly number[];
   private readonly openTimeoutMs: number;
+  private readonly recoveryOpenTimeoutMs: number;
 
   private socket: WebSocket | null = null;
   private nextRequestId = 1;
@@ -156,6 +180,11 @@ export class WsTransport implements Transport {
   private connectionListeners = new Set<
     (state: "open" | "closed") => void
   >();
+  /** Fires once per FAILED reconnect attempt (the loop that arms after
+   *  a socket that had opened drops). A bearer-scoped consumer uses it
+   *  to run the stale-bearer probe: the transport itself cannot tell a
+   *  dead token from a dead device at the upgrade (both are close 1006). */
+  private reconnectFailureListeners = new Set<(attempt: number) => void>();
   private connectPromise: Promise<WebSocket> | null = null;
   private backoffIndex = 0;
   private closing = false;
@@ -177,8 +206,11 @@ export class WsTransport implements Transport {
   public constructor(cfg: WsTransportConfig = {}) {
     this.url = cfg.url ?? defaultWsUrl();
     this.bearerToken = cfg.bearerToken;
+    this.bearerSource = cfg.bearerSource;
     this.backoffMs = cfg.backoffMs ?? DEFAULT_BACKOFF;
     this.openTimeoutMs = cfg.openTimeoutMs ?? DEFAULT_OPEN_DEADLINE_MS;
+    this.recoveryOpenTimeoutMs =
+      cfg.recoveryOpenTimeoutMs ?? RECOVERY_OPEN_DEADLINE_MS;
     // Send a clean WS close on tab unload. Using socket.close()
     // (rather than transport.close()) keeps the work synchronous
     // enough to flight before the page is gone - the browser
@@ -200,13 +232,40 @@ export class WsTransport implements Transport {
     }
   }
 
+  /** Pin a fixed bearer (or none) and re-handshake now. Replaces any
+   *  live source: after this call the snapshot IS the handshake. */
   public setBearerToken(token: string | undefined): void {
     this.bearerToken = token;
-    // Force reconnect so the new token takes effect at the next
-    // handshake. In-flight pending requests reject on close.
+    this.bearerSource = undefined;
+    this.rotateBearer();
+  }
+
+  /** Re-handshake now with whatever the source (or snapshot) says: the
+   *  in-page bearer bus calls this after a pair or a purge so a live
+   *  socket does not keep an old identity until it happens to drop.
+   *  A socket that is not open is already on the reconnect loop, which
+   *  reads the source on its next attempt; nothing to do. In-flight
+   *  pending requests reject on close. */
+  public rotateBearer(): void {
     if (this.socket !== null && this.socket.readyState === WebSocket.OPEN) {
       this.socket.close(1000, "bearer-rotated");
     }
+  }
+
+  /** The bearer this transport would present at its next handshake. */
+  public handshakeBearer(): string | undefined {
+    return handshakeBearer(this.bearerSource, this.bearerToken);
+  }
+
+  /** Failed reconnect attempts (see the field doc). Returns the
+   *  unsubscribe. */
+  public onReconnectAttemptFailed(
+    handler: (attempt: number) => void,
+  ): () => void {
+    this.reconnectFailureListeners.add(handler);
+    return (): void => {
+      this.reconnectFailureListeners.delete(handler);
+    };
   }
 
   /** Subscribe to the framework's happenings fan-out. */
@@ -256,9 +315,21 @@ export class WsTransport implements Transport {
     await this.ensureSocket();
   }
 
+  /** Open on the RECOVERY budget (a real-handshake-sized deadline) for
+   *  callers driving reconnection AFTER the critical budget is spent
+   *  (playback recovery loop). Never used on the first-paint critical
+   *  path - that stays on connect()/openTimeoutMs. */
+  public async connectRecovery(): Promise<void> {
+    if (this.closing) {
+      throw new Error("WebSocket transport is closed");
+    }
+    await this.ensureSocket(this.recoveryOpenTimeoutMs);
+  }
+
   public async close(): Promise<void> {
     this.closing = true;
     this.clearAllSubWatchdogs();
+    this.reconnectFailureListeners.clear();
     if (typeof window !== "undefined") {
       window.removeEventListener("pagehide", this.pageHideHandler);
     }
@@ -491,14 +562,16 @@ export class WsTransport implements Transport {
     }
   }
 
-  private async ensureSocket(): Promise<WebSocket> {
+  private async ensureSocket(
+    deadlineMs: number = this.openTimeoutMs
+  ): Promise<WebSocket> {
     if (this.socket !== null && this.socket.readyState === WebSocket.OPEN) {
       return this.socket;
     }
     if (this.connectPromise !== null) {
       return await this.connectPromise;
     }
-    this.connectPromise = this.openSocket();
+    this.connectPromise = this.openSocket(deadlineMs);
     try {
       return await this.connectPromise;
     } finally {
@@ -506,15 +579,19 @@ export class WsTransport implements Transport {
     }
   }
 
-  private async openSocket(): Promise<WebSocket> {
+  private async openSocket(
+    deadlineMs: number = this.openTimeoutMs
+  ): Promise<WebSocket> {
     // Canonical bearer subprotocol is `evo.bearer.<token>` (the
     // framework's extract path matches exactly this prefix; the
     // token itself is base64url unpadded, so the whole value is a
     // legal RFC 7230 token and the server echoes it in the 101).
-    const protocols =
-      this.bearerToken !== undefined
-        ? [`evo.bearer.${this.bearerToken}`]
-        : undefined;
+    // Read the bearer NOW, at the handshake - a live source sees a
+    // pair, a purge, or a kiosk remint that happened after this
+    // transport was built.
+    const protocols = handshakeProtocols(
+      handshakeBearer(this.bearerSource, this.bearerToken)
+    );
     const ws = new WebSocket(this.url, protocols);
     return await new Promise<WebSocket>((resolve, reject) => {
       // Hard open deadline. A stuck upgrade (proxy accepted the TCP
@@ -533,9 +610,9 @@ export class WsTransport implements Transport {
           // ignore - socket may already be tearing down
         }
         reject(
-          new Error(`WebSocket open exceeded ${this.openTimeoutMs}ms deadline`)
+          new Error(`WebSocket open exceeded ${deadlineMs}ms deadline`)
         );
-      }, this.openTimeoutMs);
+      }, deadlineMs);
       ws.addEventListener("open", () => {
         if (settled) {
           // Opened after we already gave up; close the late socket.
@@ -602,8 +679,13 @@ export class WsTransport implements Transport {
             code: frame.outcome.code,
             message: frame.outcome.message,
           };
-          const sub = (frame.outcome as { subclass?: unknown }).subclass;
-          if (typeof sub === "string" && sub.length > 0) {
+          // Lift the subclass from EITHER outcome.details.subclass or a
+          // flattened outcome.subclass (the direct ops flatten it) - the same
+          // reader every boundary uses, so step_up_required survives here too.
+          const sub = liftErrorSubclass(
+            frame.outcome as unknown as Record<string, unknown>
+          );
+          if (sub !== undefined) {
             errOut.subclass = sub;
           }
           resolve({ error: errOut });
@@ -688,7 +770,7 @@ export class WsTransport implements Transport {
       if (this.closing || this.socket !== null) {
         return;
       }
-      void this.openSocket()
+      void this.openSocket(this.recoveryOpenTimeoutMs)
         .then((ws) => {
           // Re-establish active subscriptions on the new socket
           // using each subscription's recorded op + payload, so
@@ -707,7 +789,13 @@ export class WsTransport implements Transport {
           }
         })
         .catch(() => {
-          // The device is still unreachable - keep retrying.
+          // The device is still unreachable - or the bearer this
+          // handshake presented is dead; the upgrade looks the same
+          // either way. Tell bearer-scoped consumers so they can run
+          // the stale-bearer probe, then keep retrying.
+          for (const handler of this.reconnectFailureListeners) {
+            handler(this.backoffIndex);
+          }
           this.scheduleReconnect();
         });
     }, delay);
@@ -721,7 +809,7 @@ export class WsTransport implements Transport {
  *  "transport delivered a response"; the inner value carries the
  *  actual operation outcome. Returns the unified error shape when
  *  detected, otherwise null. */
-function readFrameworkErrorEnvelope(
+export function readFrameworkErrorEnvelope(
   value: unknown,
 ): { code: string; message: string; subclass?: string } | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -745,12 +833,12 @@ function readFrameworkErrorEnvelope(
     code,
     message: errObj["message"] as string,
   };
-  const details = errObj["details"];
-  if (typeof details === "object" && details !== null && !Array.isArray(details)) {
-    const sub = (details as Record<string, unknown>)["subclass"];
-    if (typeof sub === "string" && sub.length > 0) {
-      out.subclass = sub;
-    }
+  // Lift the subclass from details.subclass OR a flattened error.subclass -
+  // the direct ops (household_protection_set) emit the flattened form, so a
+  // details-only read dropped step_up_required and the card never opened.
+  const sub = liftErrorSubclass(errObj);
+  if (sub !== undefined) {
+    out.subclass = sub;
   }
   return out;
 }
