@@ -41,6 +41,11 @@ import {
   PLAYBACK_NOW_PLAYING_SEED_RETRY_MS,
   playbackNowPlayingSeedShouldRetry
 } from "./playback-seed.ts";
+import { BT_SHELF } from "../cast/receiver-bluetooth.ts";
+import { BT_CONTROL, BT_SEEK, bluetoothSeekPayload, controlPayload, type RemoteAction } from "../cast/bluetooth-remote.ts";
+import { AIRPLAY_SHELF } from "../cast/receiver-airplay.ts";
+import { AIRPLAY_SEEK, airplaySeekPayload } from "../cast/airplay-seek.ts";
+import { AIRPLAY_CONTROL, airplayControlPayload, type AirplayAction } from "../cast/airplay-control.ts";
 
 const PLAYBACK_SHELF = "audio.playback";
 const PAYLOAD_VERSION = 1;
@@ -292,6 +297,127 @@ export async function dispatchPlaybackVerb(
       PLAYBACK_SHELF,
       requestType,
       { v: PAYLOAD_VERSION, ...envelope },
+      { signal: d.signal }
+    );
+    if (result.error !== undefined) {
+      return { ok: false, message: errorMessage(result.error) };
+    }
+    return { ok: true };
+  } finally {
+    d.cancel();
+  }
+}
+
+/** The player's transport, sent to the connected phone's player while it
+ *  has one: receiver.bluetooth.control { v: 1, action }. No scope, like
+ *  the player's own transport verbs, and the same shared socket. The
+ *  answer is the sink's state when the command was sent; what the phone
+ *  then does arrives on the subject. */
+export async function dispatchPhoneControl(
+  transport: WsTransport,
+  action: RemoteAction
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const payload = controlPayload(action);
+  if (payload === null) {
+    return { ok: false, message: "The phone takes play, pause, stop, next and previous only." };
+  }
+  const d = deadlineSignal(DEFAULT_SEED_DEADLINE_MS);
+  try {
+    const result = await pluginRequest(
+      transport,
+      BT_SHELF,
+      BT_CONTROL,
+      payload,
+      { signal: d.signal }
+    );
+    if (result.error !== undefined) {
+      return { ok: false, message: errorMessage(result.error) };
+    }
+    return { ok: true };
+  } finally {
+    d.cancel();
+  }
+}
+
+/** Seek while the Bluetooth capture is the current track: the player's own
+ *  seek is refused on a live capture, so the position goes to the phone
+ *  through receiver.bluetooth.seek { v: 1, position_ms }. No scope, the same
+ *  shared socket. The sink holds the phone's key and lets go when the
+ *  phone reports the position. */
+export async function dispatchBluetoothSeek(
+  transport: WsTransport,
+  positionMs: number
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const payload = bluetoothSeekPayload(positionMs);
+  if (payload === null) {
+    return { ok: false, message: "That is not a position in the track." };
+  }
+  const d = deadlineSignal(DEFAULT_SEED_DEADLINE_MS);
+  try {
+    const result = await pluginRequest(
+      transport,
+      BT_SHELF,
+      BT_SEEK,
+      payload,
+      { signal: d.signal }
+    );
+    if (result.error !== undefined) {
+      return { ok: false, message: errorMessage(result.error) };
+    }
+    return { ok: true };
+  } finally {
+    d.cancel();
+  }
+}
+
+/** Seek while the AirPlay capture is the current track: the player's own
+ *  seek is refused on a live capture, so the position goes to the sender
+ *  through receiver.airplay.seek { v: 1, position_ms }. No scope, the same
+ *  shared socket. */
+export async function dispatchSenderSeek(
+  transport: WsTransport,
+  positionMs: number
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const payload = airplaySeekPayload(positionMs);
+  if (payload === null) {
+    return { ok: false, message: "That is not a position in the track." };
+  }
+  const d = deadlineSignal(DEFAULT_SEED_DEADLINE_MS);
+  try {
+    const result = await pluginRequest(
+      transport,
+      AIRPLAY_SHELF,
+      AIRPLAY_SEEK,
+      payload,
+      { signal: d.signal }
+    );
+    if (result.error !== undefined) {
+      return { ok: false, message: errorMessage(result.error) };
+    }
+    return { ok: true };
+  } finally {
+    d.cancel();
+  }
+}
+
+/** The transport while the AirPlay capture is the current track: the
+ *  sender's own player takes it, through receiver.airplay.control
+ *  { v: 1, action }. No scope, the same shared socket. */
+export async function dispatchSenderControl(
+  transport: WsTransport,
+  action: AirplayAction
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const payload = airplayControlPayload(action);
+  if (payload === null) {
+    return { ok: false, message: "The sender takes play, pause, stop, next and previous only." };
+  }
+  const d = deadlineSignal(DEFAULT_SEED_DEADLINE_MS);
+  try {
+    const result = await pluginRequest(
+      transport,
+      AIRPLAY_SHELF,
+      AIRPLAY_CONTROL,
+      payload,
       { signal: d.signal }
     );
     if (result.error !== undefined) {

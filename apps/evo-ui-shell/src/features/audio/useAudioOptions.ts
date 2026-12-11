@@ -86,17 +86,9 @@ import {
   type UpdateZonePayload,
   type Zone,
   type ZoneEqBandPayload,
+  type ZoneEqRemoveBandPayload,
   type ZoneEqEngagedPayload
 } from "./zone-verbs";
-import { sleepTimerPayload } from "./sleep-timer";
-import {
-  ALARM_SHELF,
-  ALARM_VERBS,
-  decodeAlarmAnswer,
-  decodeAlarmCleared,
-  type Alarm,
-  type AlarmSetPayload
-} from "./alarm";
 import {
   SCENE_VERBS,
   decodeSceneAnswer,
@@ -153,11 +145,6 @@ export type ZoneVerbResult =
  *  away. */
 export type SceneVerbResult =
   | { ok: true; value: Scene }
-  | { ok: false; message: string };
-
-/** Result of one alarm verb: the decoded answer. */
-export type AlarmVerbResult<T> =
-  | { ok: true; value: T }
   | { ok: false; message: string };
 
 export type LogicalOutputVerbResult =
@@ -230,18 +217,6 @@ export interface AudioOptionsState {
    *  refuses when the active delivery plugin is not bit-perfect
    *  capable; the refusal surfaces as `ok: false`. */
   setExclusiveMode: (value: boolean) => Promise<AudioSetterResult>;
-  /** Arm the sleep timer (options.set_sleep_timer { v, seconds,
-   *  fade_ms }) - one write on audio.options, not through dispatchSetter
-   *  and not the crossfade. Whole numbers zero or greater; anything else
-   *  is refused before a send. seconds 0 with fade_ms 0 cancels. The
-   *  timer is not in the settings and is never read back. */
-  setSleepTimer: (seconds: number, fadeMs: number) => Promise<AudioSetterResult>;
-  /** Set the one alarm (alarm.set { v, weekdays, time, playlist_name } on
-   *  audio.alarm); the answer is the alarm as set. Not dispatchSetter,
-   *  not the sleep timer. There is no read of the alarm. */
-  setAlarm: (payload: AlarmSetPayload) => Promise<AlarmVerbResult<Alarm>>;
-  /** Clear the alarm (alarm.clear { v } on audio.alarm). */
-  clearAlarm: () => Promise<AlarmVerbResult<true>>;
   /** Set the between-track crossfade duration in seconds (0..=30;
    *  0 disables). */
   setCrossfadeSeconds: (value: number) => Promise<AudioSetterResult>;
@@ -299,13 +274,15 @@ export interface AudioOptionsState {
   addZone: (payload: AddZonePayload) => Promise<ZoneVerbResult>;
   updateZone: (payload: UpdateZonePayload) => Promise<ZoneVerbResult>;
   removeZone: (payload: RemoveZonePayload) => Promise<ZoneVerbResult>;
-  /** The zone's own stored EQ (G3): zone.set_eq_engaged { id, engaged }
-   *  and zone.set_eq_band { id, index, freq_hz, gain_db, q }, both on
-   *  the same zoneVerb site on audio.zones; the answer replaces that
-   *  zone by id. Not the global EQ on audio.options; selects no
-   *  composition mode. */
+  /** The zone's own stored EQ (G3): zone.set_eq_engaged { id, engaged },
+   *  zone.set_eq_band { id, index, freq_hz, gain_db, q } (the next index
+   *  adds a band) and zone.remove_eq_band { id, index }, all on the same
+   *  zoneVerb site on audio.zones; the answer, with the values the device
+   *  kept, replaces that zone by id. Not the global EQ on audio.options;
+   *  selects no composition mode. */
   setZoneEqEngaged: (payload: ZoneEqEngagedPayload) => Promise<ZoneVerbResult>;
   setZoneEqBand: (payload: ZoneEqBandPayload) => Promise<ZoneVerbResult>;
+  removeZoneEqBand: (payload: ZoneEqRemoveBandPayload) => Promise<ZoneVerbResult>;
   /** Scene names from scene.list on shelf audio.zones, in the answer's
    *  order. Read once at connect, after zone.list, with { v } and nothing
    *  else; never re-read - each scene write answers its scene and this
@@ -933,7 +910,8 @@ export function useAudioOptions(): AudioOptionsState {
         | UpdateZonePayload
         | RemoveZonePayload
         | ZoneEqEngagedPayload
-        | ZoneEqBandPayload,
+        | ZoneEqBandPayload
+        | ZoneEqRemoveBandPayload,
       apply: (list: ReadonlyArray<Zone>, zone: Zone) => ReadonlyArray<Zone>
     ): Promise<ZoneVerbResult> => {
       const result = await writeRequest(ZONES_SHELF, requestType, {
@@ -970,6 +948,10 @@ export function useAudioOptions(): AudioOptionsState {
   );
   const setZoneEqBand = useCallback(
     (payload: ZoneEqBandPayload) => zoneVerb(ZONE_VERBS.setEqBand, payload, withZoneUpdated),
+    [zoneVerb]
+  );
+  const removeZoneEqBand = useCallback(
+    (payload: ZoneEqRemoveBandPayload) => zoneVerb(ZONE_VERBS.removeEqBand, payload, withZoneUpdated),
     [zoneVerb]
   );
 
@@ -1016,62 +998,6 @@ export function useAudioOptions(): AudioOptionsState {
   const removeScene = useCallback(
     (payload: SceneNamePayload) => sceneVerb(SCENE_VERBS.remove, payload, withSceneRemoved, false),
     [sceneVerb]
-  );
-
-  // The sleep timer (H2): one write site on audio.options, the versioned
-  // envelope around { seconds, fade_ms }. Not dispatchSetter (whose
-  // { v, value } envelope it is not) and no settings re-read - the timer
-  // is not in the settings. A non-whole or negative number sends nothing.
-  const setSleepTimer = useCallback(
-    async (seconds: number, fadeMs: number): Promise<AudioSetterResult> => {
-      const payload = sleepTimerPayload(seconds, fadeMs);
-      if (payload === null) {
-        return { ok: false, message: "The timer takes whole numbers, zero or greater." };
-      }
-      const result = await writeRequest(OPTIONS_SHELF, "options.set_sleep_timer", {
-        v: PAYLOAD_VERSION,
-        ...payload
-      });
-      if (result.error !== undefined) {
-        return { ok: false, message: errorMessage(result.error) };
-      }
-      return { ok: true };
-    },
-    [writeRequest]
-  );
-
-  // The alarm: one write site on audio.alarm, the versioned envelope
-  // around the helper's payload, the answer decoded by the verb's own
-  // decoder. Not dispatchSetter, no settings re-read, and no read of the
-  // alarm anywhere - the glass shows what a set answered, or nothing.
-  const alarmVerb = useCallback(
-    async <T,>(
-      requestType: string,
-      payload: AlarmSetPayload | Record<string, never>,
-      decode: (raw: unknown) => T | null
-    ): Promise<AlarmVerbResult<T>> => {
-      const result = await writeRequest(ALARM_SHELF, requestType, {
-        v: PAYLOAD_VERSION,
-        ...payload
-      });
-      if (result.error !== undefined) {
-        return { ok: false, message: errorMessage(result.error) };
-      }
-      const value = decode(result.value);
-      if (value === null) {
-        return { ok: false, message: "The alarm answered with nothing the glass can show." };
-      }
-      return { ok: true, value };
-    },
-    [writeRequest]
-  );
-  const setAlarm = useCallback(
-    (payload: AlarmSetPayload) => alarmVerb(ALARM_VERBS.set, payload, decodeAlarmAnswer),
-    [alarmVerb]
-  );
-  const clearAlarm = useCallback(
-    () => alarmVerb(ALARM_VERBS.clear, {}, decodeAlarmCleared),
-    [alarmVerb]
   );
 
   const listEqPresets = useCallback(async (): Promise<
@@ -1269,9 +1195,6 @@ export function useAudioOptions(): AudioOptionsState {
     setVolumeNormalization,
     setExclusiveMode,
     setCrossfadeSeconds,
-    setSleepTimer,
-    setAlarm,
-    clearAlarm,
     setGapless,
     setEqEngaged,
     setEqBand,
@@ -1292,6 +1215,7 @@ export function useAudioOptions(): AudioOptionsState {
     removeZone,
     setZoneEqEngaged,
     setZoneEqBand,
+    removeZoneEqBand,
     scenes,
     saveScene,
     recallScene,

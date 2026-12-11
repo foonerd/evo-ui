@@ -99,8 +99,8 @@ test("the hook: reads on the seed socket; the set by the language / backup beare
   assert.ok(/subclass:/.test(set), "the refusal keeps its class for the household door");
   assert.equal((c.match(/pluginRequest\(/g) ?? []).length, 3, "one send per verb");
   assert.ok(!/tryUseFrameworkTransport|setBearerToken|writeRequest|useAudioOptions|ui\.locale|UI_LOCALE_SETTINGS_KEY|alarm\.reschedule|audio\.alarm|language\.set/.test(c), "not the shared socket, not the audio write path, no ui.locale, no alarm call, not the language verb");
-  assert.equal((audioHook.match(/await writeRequest\(/g) ?? []).length, 14, "the audio write-socket count stays 14");
-  assert.ok(/length, 14,/.test(socketPin));
+  assert.equal((audioHook.match(/await writeRequest\(/g) ?? []).length, 12, "the audio write-socket count is 12: the alarm and the sleep timer left for the Alarms surface");
+  assert.ok(/length, 12,/.test(socketPin));
   assert.ok(!/timezone/i.test(code(audioHook) + code(languageHook) + code(languageRow)), "the audio hook and the language row are untouched");
 });
 

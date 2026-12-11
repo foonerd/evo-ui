@@ -4,6 +4,19 @@
 // sessionStorage so F5 paints exact player state immediately; live
 // get_now_playing reconciles. Connection popups are policy in
 // playback-connection-chrome.tsx (quiet connecting, loud error).
+//
+// While a connected Bluetooth phone has a player of its own (the sink's
+// remote.player) and either the sink is streaming or this player is
+// stopped, the transport - play, resume, pause, stop, next, previous - goes
+// to the phone through receiver.bluetooth.control on the same shared
+// socket; the phone's answer arrives on the sink's subject. Local music
+// that is playing or paused keeps the player's own verbs. Volume and the
+// modes stay the player's. While the AirPlay capture is the current track,
+// the transport goes to the sender instead: play, pause, stop, next and
+// previous through receiver.airplay.control (resume sends play), and seek
+// through receiver.airplay.seek (the player's own seek is refused on a live
+// capture). While the Bluetooth capture is the current track the slider is
+// offered and the position goes to receiver.bluetooth.seek.
 
 import type { ComponentChildren } from "preact";
 import { createContext, createElement } from "preact";
@@ -19,11 +32,32 @@ import {
   useFrameworkTransport
 } from "../../runtime/framework-transport";
 import {
+  dispatchBluetoothSeek,
+  dispatchPhoneControl,
   dispatchPlaybackVerb,
+  dispatchSenderControl,
+  dispatchSenderSeek,
   refreshNowPlayingSeed,
   startPlaybackSession,
   type PlaybackSessionConnection
 } from "./playback-session";
+import { useShelfSubject } from "../../runtime/use-shelf-subject";
+import { t } from "../../runtime/i18n";
+import {
+  BT_SHELF,
+  BT_VERBS,
+  decodeBluetoothAnswer,
+  decodeBluetoothHappening,
+  type BluetoothState
+} from "../cast/receiver-bluetooth";
+import {
+  PLAYBACK_TO_REMOTE,
+  isBluetoothCapture,
+  phoneHasTransport,
+  type RemoteAction
+} from "../cast/bluetooth-remote";
+import { isAirplayCapture } from "../cast/airplay-seek";
+import { PLAYBACK_TO_AIRPLAY, type AirplayAction } from "../cast/airplay-control";
 import {
   readLastNowPlaying,
   writeLastNowPlaying
@@ -65,6 +99,9 @@ export interface PlaybackState {
   previous: () => Promise<PlaybackVerbResult>;
   seek: (positionMs: number) => Promise<PlaybackVerbResult>;
   seekByDelta: (deltaMs: number) => Promise<PlaybackVerbResult>;
+  /** The sliders are offered. A missing duration still leaves the
+   *  control inactive. */
+  canSeek: boolean;
   setVolume: (volume: number) => Promise<PlaybackVerbResult>;
   setMute: (enabled: boolean) => Promise<PlaybackVerbResult>;
   setRepeat: (enabled: boolean) => Promise<PlaybackVerbResult>;
@@ -90,6 +127,13 @@ function toConnection(
   }
   return { kind: "error", reason: state.reason };
 }
+
+const BLUETOOTH_MESSAGES = {
+  wsUnavailable: () => t("collection.wsUnavailable"),
+  notConnected: () => t("cast.bluetooth.notConnected"),
+  noResponse: (n: number, detail: string) => t("cast.bluetooth.noResponse", { n, detail }),
+  refused: () => t("cast.bluetooth.refused")
+};
 
 function usePlaybackController(): PlaybackState {
   const transport = useFrameworkTransport();
@@ -177,6 +221,26 @@ function usePlaybackController(): PlaybackState {
     [transport]
   );
 
+  // The Bluetooth sink's state, for the connected phone's own player.
+  const bluetooth = useShelfSubject<BluetoothState>({
+    shelf: BT_SHELF,
+    readRequestType: BT_VERBS.getState,
+    decodeRead: decodeBluetoothAnswer,
+    decodeHappening: decodeBluetoothHappening,
+    messages: BLUETOOTH_MESSAGES
+  });
+  const phone = phoneHasTransport(bluetooth.state, sample.nowPlaying?.transportState ?? null);
+  const senderSeek = isAirplayCapture(sample.nowPlaying?.track?.mpdPath ?? null);
+  const btCapture = isBluetoothCapture(sample.nowPlaying?.track?.mpdPath ?? null);
+  const toSender = useCallback(
+    (action: AirplayAction) => dispatchSenderControl(transport, action),
+    [transport]
+  );
+  const toPhone = useCallback(
+    (action: RemoteAction) => dispatchPhoneControl(transport, action),
+    [transport]
+  );
+
   const play = useCallback(() => dispatchVerb("play", {}), [dispatchVerb]);
   const pause = useCallback(() => dispatchVerb("pause", {}), [dispatchVerb]);
   const resume = useCallback(() => dispatchVerb("resume", {}), [dispatchVerb]);
@@ -237,13 +301,14 @@ function usePlaybackController(): PlaybackState {
     nowPlaying: sample.nowPlaying,
     nowPlayingObservedAtMs: sample.observedAtMs,
     streamFormat,
-    play,
-    pause,
-    resume,
-    stop,
-    next,
-    previous,
-    seek,
+    play: senderSeek ? () => toSender(PLAYBACK_TO_AIRPLAY.play) : phone ? () => toPhone(PLAYBACK_TO_REMOTE.play) : play,
+    pause: senderSeek ? () => toSender(PLAYBACK_TO_AIRPLAY.pause) : phone ? () => toPhone(PLAYBACK_TO_REMOTE.pause) : pause,
+    resume: senderSeek ? () => toSender(PLAYBACK_TO_AIRPLAY.resume) : phone ? () => toPhone(PLAYBACK_TO_REMOTE.resume) : resume,
+    stop: senderSeek ? () => toSender(PLAYBACK_TO_AIRPLAY.stop) : phone ? () => toPhone(PLAYBACK_TO_REMOTE.stop) : stop,
+    next: senderSeek ? () => toSender(PLAYBACK_TO_AIRPLAY.next) : phone ? () => toPhone(PLAYBACK_TO_REMOTE.next) : next,
+    previous: senderSeek ? () => toSender(PLAYBACK_TO_AIRPLAY.previous) : phone ? () => toPhone(PLAYBACK_TO_REMOTE.previous) : previous,
+    seek: senderSeek ? (positionMs: number) => dispatchSenderSeek(transport, positionMs) : btCapture ? (positionMs: number) => dispatchBluetoothSeek(transport, positionMs) : seek,
+    canSeek: true,
     seekByDelta,
     setVolume,
     setMute,

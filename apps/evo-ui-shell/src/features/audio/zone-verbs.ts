@@ -25,14 +25,22 @@ export const ZONE_VERBS = {
   update: "zone.update",
   remove: "zone.remove",
   setEqEngaged: "zone.set_eq_engaged",
-  setEqBand: "zone.set_eq_band"
+  setEqBand: "zone.set_eq_band",
+  removeEqBand: "zone.remove_eq_band"
 } as const;
 
 // A zone's own EQ, stored beside its name and membership: engaged or not,
-// and exactly ten bands with the same ranges as the global EQ. This is
-// a stored value the plugin answers; nothing here is the global EQ on
+// and from 1 to 31 bands with the same ranges as the global EQ; a new zone
+// has 10 flat ones. The device keeps a frequency in whole Hz, a gain to
+// 0.1 dB and a Q to 0.01, and answers the values it kept. This is a stored
+// value the plugin answers; nothing here is the global EQ on
 // audio.options, and nothing here selects a composition mode.
-export const ZONE_EQ_BAND_COUNT = 10;
+export const ZONE_EQ_BAND_MIN = 1;
+export const ZONE_EQ_BAND_MAX = 31;
+export const ZONE_EQ_BAND_DEFAULT = 10;
+export const ZONE_EQ_FREQ_STEP_HZ = 1;
+export const ZONE_EQ_GAIN_STEP_DB = 0.1;
+export const ZONE_EQ_Q_STEP = 0.01;
 export const ZONE_EQ_FREQ_MIN_HZ = 20;
 export const ZONE_EQ_FREQ_MAX_HZ = 20000;
 export const ZONE_EQ_GAIN_MIN_DB = -15;
@@ -48,15 +56,20 @@ export interface ZoneEqBand {
 
 export interface ZoneEq {
   engaged: boolean;
-  /** Exactly ZONE_EQ_BAND_COUNT bands. */
+  /** ZONE_EQ_BAND_MIN to ZONE_EQ_BAND_MAX bands, in the device's order. */
   bands: ZoneEqBand[];
 }
 
-/** The EQ a new zone starts with: off, every band 1000 Hz, 0 dB, Q 1. */
+/** One flat band: 1000 Hz, 0 dB, Q 1. */
+function flatBand(): ZoneEqBand {
+  return { freqHz: 1000, gainDb: 0, q: 1 };
+}
+
+/** The EQ a new zone starts with: off, ten flat bands. */
 export function flatZoneEq(): ZoneEq {
   return {
     engaged: false,
-    bands: Array.from({ length: ZONE_EQ_BAND_COUNT }, () => ({ freqHz: 1000, gainDb: 0, q: 1 }))
+    bands: Array.from({ length: ZONE_EQ_BAND_DEFAULT }, flatBand)
   };
 }
 
@@ -116,6 +129,7 @@ export function removeZonePayload(id: string): RemoveZonePayload {
 
 export type ZoneEqEngagedPayload = { id: string; engaged: boolean };
 export type ZoneEqBandPayload = { id: string; index: number; freq_hz: number; gain_db: number; q: number };
+export type ZoneEqRemoveBandPayload = { id: string; index: number };
 
 /** The engage payload, or null when the flag does not change: nothing
  *  is sent. */
@@ -128,16 +142,36 @@ function inRange(v: number, min: number, max: number): boolean {
   return Number.isFinite(v) && v >= min && v <= max;
 }
 
-/** The band payload, or null when the index is outside 0..9, a field is
- *  outside its range, or the band is as it already is: nothing is sent. */
+/** The band payload, or null when nothing is sent: an index that is
+ *  neither a band the zone has nor the next one (the next one adds a band,
+ *  until the zone has ZONE_EQ_BAND_MAX), a frequency that is not whole Hz,
+ *  a field outside its range, or the band as it already is. */
 export function zoneEqBandPayload(current: Zone, index: number, band: ZoneEqBand): ZoneEqBandPayload | null {
-  if (!Number.isInteger(index) || index < 0 || index >= ZONE_EQ_BAND_COUNT) return null;
+  const count = current.eq.bands.length;
+  if (!Number.isInteger(index) || index < 0 || index > count) return null;
+  if (index === count && count >= ZONE_EQ_BAND_MAX) return null;
+  if (!Number.isInteger(band.freqHz)) return null;
   if (!inRange(band.freqHz, ZONE_EQ_FREQ_MIN_HZ, ZONE_EQ_FREQ_MAX_HZ)) return null;
   if (!inRange(band.gainDb, ZONE_EQ_GAIN_MIN_DB, ZONE_EQ_GAIN_MAX_DB)) return null;
   if (!inRange(band.q, ZONE_EQ_Q_MIN, ZONE_EQ_Q_MAX)) return null;
   const was = current.eq.bands[index];
   if (was !== undefined && was.freqHz === band.freqHz && was.gainDb === band.gainDb && was.q === band.q) return null;
   return { id: current.id, index, freq_hz: band.freqHz, gain_db: band.gainDb, q: band.q };
+}
+
+/** Add a band: a flat one at the next index, or null when the zone has
+ *  ZONE_EQ_BAND_MAX already. */
+export function zoneEqAddBandPayload(current: Zone): ZoneEqBandPayload | null {
+  return zoneEqBandPayload(current, current.eq.bands.length, flatBand());
+}
+
+/** Remove a band: the id and the index, or null when the zone has no such
+ *  band or it is the last one - the last band stays. */
+export function zoneEqRemoveBandPayload(current: Zone, index: number): ZoneEqRemoveBandPayload | null {
+  const count = current.eq.bands.length;
+  if (!Number.isInteger(index) || index < 0 || index >= count) return null;
+  if (count <= ZONE_EQ_BAND_MIN) return null;
+  return { id: current.id, index };
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -156,11 +190,12 @@ function decodeZoneEqBand(raw: unknown): ZoneEqBand | null {
 }
 
 /** The zone's eq { engaged, bands }, or null when it is absent or the
- *  band list is not exactly ZONE_EQ_BAND_COUNT bands. */
+ *  band list holds fewer than ZONE_EQ_BAND_MIN or more than
+ *  ZONE_EQ_BAND_MAX bands. The bands are painted by the count answered. */
 export function decodeZoneEq(raw: unknown): ZoneEq | null {
   if (!isObject(raw)) return null;
   const bandsRaw = raw["bands"];
-  if (!Array.isArray(bandsRaw) || bandsRaw.length !== ZONE_EQ_BAND_COUNT) return null;
+  if (!Array.isArray(bandsRaw) || bandsRaw.length < ZONE_EQ_BAND_MIN || bandsRaw.length > ZONE_EQ_BAND_MAX) return null;
   const bands: ZoneEqBand[] = [];
   for (const b of bandsRaw) {
     const band = decodeZoneEqBand(b);
@@ -171,8 +206,8 @@ export function decodeZoneEq(raw: unknown): ZoneEq | null {
 }
 
 /** One zone { id, name, logical_output_ids, eq }, or null when it is not
- *  one - a zone without eq, or with a band list that is not exactly ten,
- *  is left out. */
+ *  one - a zone without eq, or with a band list outside 1 to 31, is left
+ *  out. */
 export function decodeZone(raw: unknown): Zone | null {
   if (!isObject(raw)) return null;
   const id = raw["id"];

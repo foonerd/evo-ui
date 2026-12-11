@@ -10,14 +10,19 @@
 // never step_up_required. No client-side rank check gates the
 // controls.
 //
-// A hand-minted admin bearer for bench work still needs the plugins
-// scope (the plugin-request wire op) and subjects (the happenings
-// subscription) beside network_admin, because presenting a bearer
-// replaces the anonymous LAN-trust grants:
+// A hand-minted admin bearer for bench work needs more than
+// network_admin, because presenting a bearer replaces the anonymous
+// LAN-trust grants:
 //
 //   evo-plugin-tool admin auth mint-bearer-token \
 //     --reason "..." --ttl-seconds 3600 \
-//     --scope network_admin --scope plugins --scope subjects
+//     --scope request --scope plugins --scope network_admin --scope subjects
+//
+// (request covers the plugin-request wire op - it is the dispatch key,
+// and a bearer without it dispatches no plugin verb; plugins covers the
+// plugin reads and any verb that declares no capability; network_admin
+// covers the share writes; subjects covers the happenings
+// subscription.)
 //
 // Share STATE lives per share (network.share.get_state + the
 // network_share_state subject), not on the configured record; this

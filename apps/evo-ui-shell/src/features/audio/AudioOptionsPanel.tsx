@@ -59,8 +59,6 @@ import { OutputControlRow } from "./OutputControlRow";
 import { LogicalOutputList } from "./LogicalOutputList";
 import { ZoneList } from "./ZoneList";
 import { SceneList } from "./SceneList";
-import { SLEEP_TIMER_CANCEL, parseWholeNumber } from "./sleep-timer";
-import { ALARM_WEEKDAYS, alarmSetPayload, toggleWeekday, type Alarm } from "./alarm";
 import type { OutputState } from "./output-verbs";
 import type { OutputVerbResult } from "./useAudioOptions";
 import {
@@ -185,9 +183,6 @@ export function AudioOptionsPanel({
     setVolumeNormalization,
     setExclusiveMode,
     setCrossfadeSeconds,
-    setSleepTimer,
-    setAlarm,
-    clearAlarm,
     setGapless,
     setEqEngaged,
     setEqBand,
@@ -208,6 +203,7 @@ export function AudioOptionsPanel({
     removeZone,
     setZoneEqEngaged,
     setZoneEqBand,
+    removeZoneEqBand,
     scenes,
     saveScene,
     recallScene,
@@ -515,69 +511,6 @@ export function AudioOptionsPanel({
     if (!r.ok) setSetterError(r.message);
   };
 
-  // Sleep timer (H2): two drafts the operator types; nothing is sent
-  // until Set timer or Cancel timer. The timer is kept by the player and
-  // never read back, so nothing here paints an armed timer.
-  const [sleepSecondsDraft, setSleepSecondsDraft] = useState<string>("");
-  const [sleepFadeDraft, setSleepFadeDraft] = useState<string>("");
-  const [sleepBusy, setSleepBusy] = useState<boolean>(false);
-  const [sleepError, setSleepError] = useState<string | null>(null);
-  const onArmSleepTimer = async (): Promise<void> => {
-    const seconds = parseWholeNumber(sleepSecondsDraft);
-    const fadeMs = parseWholeNumber(sleepFadeDraft);
-    if (seconds === null || fadeMs === null) return;
-    setSleepBusy(true);
-    setSleepError(null);
-    const r = await setSleepTimer(seconds, fadeMs);
-    setSleepBusy(false);
-    if (!r.ok) setSleepError(r.message);
-  };
-  const onCancelSleepTimer = async (): Promise<void> => {
-    setSleepBusy(true);
-    setSleepError(null);
-    const r = await setSleepTimer(SLEEP_TIMER_CANCEL.seconds, SLEEP_TIMER_CANCEL.fade_ms);
-    setSleepBusy(false);
-    if (!r.ok) setSleepError(r.message);
-  };
-
-  // Alarm: weekdays in the order the operator chose them, a local time
-  // and a playlist name, held as drafts. Nothing is sent until Set alarm
-  // or Clear alarm. There is no read, so on connect no alarm is shown; the
-  // alarm shown is the one a set answered, and a clear answered ok takes
-  // it away. A refused set leaves the alarm shown as it was.
-  const [alarmDays, setAlarmDays] = useState<string[]>([]);
-  const [alarmTimeDraft, setAlarmTimeDraft] = useState<string>("");
-  const [alarmPlaylistDraft, setAlarmPlaylistDraft] = useState<string>("");
-  const [alarmShown, setAlarmShown] = useState<Alarm | null>(null);
-  const [alarmBusy, setAlarmBusy] = useState<boolean>(false);
-  const [alarmError, setAlarmError] = useState<string | null>(null);
-  const onSetAlarm = async (): Promise<void> => {
-    if (locked) return;
-    const payload = alarmSetPayload(alarmDays, alarmTimeDraft, alarmPlaylistDraft);
-    if (payload === null) return;
-    setAlarmBusy(true);
-    setAlarmError(null);
-    const r = await setAlarm(payload);
-    setAlarmBusy(false);
-    if (r.ok) {
-      setAlarmShown(r.value);
-    } else {
-      setAlarmError(r.message);
-    }
-  };
-  const onClearAlarm = async (): Promise<void> => {
-    if (locked) return;
-    setAlarmBusy(true);
-    setAlarmError(null);
-    const r = await clearAlarm();
-    setAlarmBusy(false);
-    if (r.ok) {
-      setAlarmShown(null);
-    } else {
-      setAlarmError(r.message);
-    }
-  };
-
   const onGaplessChange = async (value: boolean): Promise<void> => {
     setSetterError(null);
     const r = await setGapless(value);
@@ -867,6 +800,7 @@ export function AudioOptionsPanel({
             onRemove={removeZone}
             onSetEqEngaged={setZoneEqEngaged}
             onSetEqBand={setZoneEqBand}
+            onRemoveEqBand={removeZoneEqBand}
           />
           {/* end audio-zones */}
           <SceneList
@@ -1251,153 +1185,6 @@ export function AudioOptionsPanel({
           }
         />
       </label>
-
-      <div className="audio-sleep-timer">
-        <p className="audio-dsp-title">{t("audioopt.sleepTimer")}</p>
-        <div className="audio-eq-preset-line">
-          <label className="audio-eq-preset-field" htmlFor="audio-sleep-seconds">
-            <span>{t("audioopt.sleepSeconds")}</span>
-            <input
-              id="audio-sleep-seconds"
-              type="number"
-              min={0}
-              step={1}
-              inputMode="numeric"
-              value={sleepSecondsDraft}
-              disabled={locked || sleepBusy}
-              onInput={(ev) => setSleepSecondsDraft((ev.currentTarget as HTMLInputElement).value)}
-            />
-          </label>
-          <label className="audio-eq-preset-field" htmlFor="audio-sleep-fade">
-            <span>{t("audioopt.sleepFadeMs")}</span>
-            <input
-              id="audio-sleep-fade"
-              type="number"
-              min={0}
-              step={1}
-              inputMode="numeric"
-              value={sleepFadeDraft}
-              disabled={locked || sleepBusy}
-              onInput={(ev) => setSleepFadeDraft((ev.currentTarget as HTMLInputElement).value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="audio-eq-preset-btn"
-            disabled={
-              locked ||
-              sleepBusy ||
-              parseWholeNumber(sleepSecondsDraft) === null ||
-              parseWholeNumber(sleepFadeDraft) === null
-            }
-            onClick={() => void onArmSleepTimer()}
-          >
-            {t("audioopt.sleepArm")}
-          </button>
-          <button
-            type="button"
-            className="audio-eq-preset-btn"
-            disabled={locked || sleepBusy}
-            onClick={() => void onCancelSleepTimer()}
-          >
-            {t("audioopt.sleepCancel")}
-          </button>
-        </div>
-        <p className="audio-stage-note">{t("audioopt.sleepNote")}</p>
-        {sleepError !== null ? (
-          <div className="audio-options-setter-error" role="alert">
-            <span>{sleepError}</span>
-          </div>
-        ) : null}
-      </div>
-      {/* end audio-sleep-timer */}
-
-      <div className="audio-alarm">
-        <p className="audio-dsp-title">{t("audioopt.alarm")}</p>
-        <p className="audio-stage-note">
-          {alarmShown === null
-            ? t("audioopt.alarmNone")
-            : t("audioopt.alarmShown", {
-                days: alarmShown.weekdays
-                  .map((d) =>
-                    (ALARM_WEEKDAYS as ReadonlyArray<string>).includes(d)
-                      ? t(`audioopt.alarmDay.${d}` as never)
-                      : d
-                  )
-                  .join(", "),
-                time: alarmShown.time,
-                name: alarmShown.playlistName
-              })}
-        </p>
-        <span className="audio-zone-choices" role="group" aria-label={t("audioopt.alarmDays")}>
-          {ALARM_WEEKDAYS.map((day) => (
-            <button
-              key={day}
-              type="button"
-              className={
-                alarmDays.includes(day)
-                  ? "library-mode-btn library-mode-active"
-                  : "library-mode-btn"
-              }
-              aria-pressed={alarmDays.includes(day)}
-              disabled={locked || alarmBusy}
-              onClick={() => setAlarmDays((cur) => toggleWeekday(cur, day))}
-            >
-              {t(`audioopt.alarmDay.${day}` as never)}
-            </button>
-          ))}
-        </span>
-        <div className="audio-eq-preset-line">
-          <label className="audio-eq-preset-field" htmlFor="audio-alarm-time">
-            <span>{t("audioopt.alarmTime")}</span>
-            <input
-              id="audio-alarm-time"
-              type="time"
-              step={60}
-              value={alarmTimeDraft}
-              disabled={locked || alarmBusy}
-              onInput={(ev) => setAlarmTimeDraft((ev.currentTarget as HTMLInputElement).value)}
-            />
-          </label>
-          <label className="audio-eq-preset-field" htmlFor="audio-alarm-playlist">
-            <span>{t("audioopt.alarmPlaylist")}</span>
-            <input
-              id="audio-alarm-playlist"
-              type="text"
-              value={alarmPlaylistDraft}
-              placeholder={t("audioopt.alarmPlaylistPlaceholder")}
-              disabled={locked || alarmBusy}
-              onInput={(ev) => setAlarmPlaylistDraft((ev.currentTarget as HTMLInputElement).value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="audio-eq-preset-btn"
-            disabled={
-              locked ||
-              alarmBusy ||
-              alarmSetPayload(alarmDays, alarmTimeDraft, alarmPlaylistDraft) === null
-            }
-            onClick={() => void onSetAlarm()}
-          >
-            {t("audioopt.alarmSet")}
-          </button>
-          <button
-            type="button"
-            className="audio-eq-preset-btn"
-            disabled={locked || alarmBusy}
-            onClick={() => void onClearAlarm()}
-          >
-            {t("audioopt.alarmClear")}
-          </button>
-        </div>
-        {alarmError !== null ? (
-          <div className="audio-options-setter-error" role="alert">
-            <span>{alarmError}</span>
-          </div>
-        ) : null}
-      </div>
-      {/* end audio-alarm */}
 
       <label className="settings-label" htmlFor="audio-gapless">
         <span>{t("audioopt.gapless")}</span>

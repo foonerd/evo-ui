@@ -102,8 +102,8 @@ test("the hook: one read of each verb on the shared socket through pluginRequest
   assert.ok(!/setInterval|setTimeout/.test(c), "no standing poll");
   assert.equal((c.match(/if \(cancelled \|\| r\.error !== undefined\) return;/g) ?? []).length, 2, "a refused read leaves what is showing");
   assert.ok(!/setInfo\(null\)|setVersion\(null\)/.test(c), "a refused read never blanks About");
-  assert.equal((audioHook.match(/await writeRequest\(/g) ?? []).length, 14, "the audio write-socket count stays 14");
-  assert.ok(/length, 14,/.test(socketPin));
+  assert.equal((audioHook.match(/await writeRequest\(/g) ?? []).length, 12, "the audio write-socket count is 12: the alarm and the sleep timer left for the Alarms surface");
+  assert.ok(/length, 12,/.test(socketPin));
   assert.ok(!/get_system_info|get_system_version|system\.info/.test(audioHook + socketPin), "neither verb is a write site");
 });
 

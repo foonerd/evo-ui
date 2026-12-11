@@ -75,7 +75,7 @@ export function StageSurface(props: StageSurfaceProps) {
   const {
     connection,
     nowPlaying, nowPlayingObservedAtMs, streamFormat,
-    play, pause, resume, next, previous, seek,
+    play, pause, resume, next, previous, seek, canSeek,
     setVolume, setMute, setRepeat, setShuffleMode, setSingle,
     refreshNowPlaying,
   } = usePlayback();
@@ -252,6 +252,7 @@ export function StageSurface(props: StageSurfaceProps) {
               <CoverImg
                 className="playback-hero-art-img"
                 src={track?.artworkUrl ?? null}
+                retry
                 fallback={<HeartbeatMark />}
               />
             </div>
@@ -323,9 +324,9 @@ export function StageSurface(props: StageSurfaceProps) {
               max={100}
               step={0.1}
               value={pendingSeekPercent ?? progressPercent}
-              disabled={busy || durationMs === null || durationMs <= 0}
+              disabled={busy || !canSeek || durationMs === null || durationMs <= 0}
               onChange={(e) => {
-                if (durationMs === null || durationMs <= 0) return;
+                if (!canSeek || durationMs === null || durationMs <= 0) return;
                 const pct = Number((e.currentTarget as HTMLInputElement).value);
                 setPendingSeekPercent(pct);
                 void runVerb(() => seek(Math.round((pct / 100) * durationMs)));
