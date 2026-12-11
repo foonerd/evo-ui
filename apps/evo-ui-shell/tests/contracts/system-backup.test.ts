@@ -3,14 +3,17 @@
 // system.backup ride the same bearer rule as reboot_device - a stored
 // bearer goes on a private socket that presents it, and with no bearer
 // they stay on the hook's anonymous seed socket. They are not the audio
-// write path; the audio write-socket count stays 14. Export sends { v: 1 }
+// write path; the audio write-socket count stays 12. Export sends { v: 1 }
 // and the answered backup is what the screen holds; a paste replaces what
 // the screen holds and sends nothing. Import asks first; cancel sends
 // nothing; import sends { v: 1, backup } with the backup on screen, and a
 // backup that does not parse sends nothing. The answer's refused list is
 // painted; an empty list means every item went back. A refused verb leaves
-// the backup on screen. While the stage is locked (a verb in flight)
-// neither button sends. No password and no share in the payload.
+// the backup on screen. A household lock on either verb paints the
+// household line and opens the one household door; any other refusal
+// paints its message. The import ask says what a restore replaces and
+// what stays. While the stage is locked (a verb in flight) neither button
+// sends. No password and no share in the payload.
 // Run:
 //   node --experimental-strip-types --test tests/contracts/system-backup.test.ts
 import { test } from "node:test";
@@ -102,8 +105,8 @@ test("the bearer rule is reboot's: a stored bearer rides a private socket; no be
   assert.equal((c.match(/pluginRequest\(/g) ?? []).length, 2, "one send per verb");
   assert.equal((c.match(/const transport = writeTransport\(\);/g) ?? []).length, 2, "each verb picks its socket by the rule");
   assert.ok(!/system\.backup|export_backup|import_backup/.test(audioHook + socketPin), "neither verb rides the audio write path");
-  assert.equal((audioHook.match(/await writeRequest\(/g) ?? []).length, 14, "the audio write-socket count stays 14");
-  assert.ok(/length, 14,/.test(socketPin));
+  assert.equal((audioHook.match(/await writeRequest\(/g) ?? []).length, 12, "the audio write-socket count is 12: the alarm and the sleep timer left for the Alarms surface");
+  assert.ok(/length, 12,/.test(socketPin));
   assert.ok(!/backup/i.test(power), "reboot and power-off stay on their own socket; the power hook is untouched");
 });
 
@@ -113,7 +116,10 @@ test("the stage: export fills the screen; a paste replaces it and sends nothing;
   assert.ok(/if \(locked\) return;/.test(exp), "locked sends nothing");
   assert.equal((exp.match(/exportBackup\(/g) ?? []).length, 1, "export sends once");
   assert.ok(/if \(r\.ok\) \{\s*setText\(backupText\(r\.value\)\);/.test(exp), "the answered backup is what the screen holds");
-  assert.ok(/\} else \{\s*setError\(r\.message\);\s*\}/.test(exp) && (exp.match(/setText\(/g) ?? []).length === 1, "a refused export leaves the screen");
+  // Lifted (household door): a refusal no longer paints its message in
+  // every case; a household lock paints the household line and opens the
+  // one door, and any other refusal paints its message.
+  assert.ok(/\} else if \(isHouseholdLocked\(r\)\) \{\s*setError\(t\("household\.locked\.body"\)\);\s*if \(household !== null\) household\.open\(\);\s*\} else \{\s*setError\(r\.message\);\s*\}/.test(exp) && (exp.match(/setText\(/g) ?? []).length === 1, "a refused export leaves the screen; a household lock opens the one door");
   assert.ok(/onInput=\{\(ev\) => setText\(\(ev\.currentTarget as HTMLTextAreaElement\)\.value\)\}/.test(panel), "a paste replaces what the screen holds");
   assert.ok(!/onInput=\{[^}]*(exportBackup|importBackup|onExport|onImport)/.test(panel), "a paste sends nothing");
   const ask = between(panel, "const onAskImport = ()", "\n  };");
@@ -127,12 +133,36 @@ test("the stage: export fills the screen; a paste replaces it and sends nothing;
   assert.equal((imp.match(/importBackup\(/g) ?? []).length, 1, "import sends once");
   assert.ok(/await importBackup\(backup\)/.test(imp));
   assert.ok(!/setText\(/.test(imp), "import never changes the screen");
-  assert.ok(/if \(r\.ok\) \{\s*setRefused\(r\.value\);\s*\} else \{\s*setError\(r\.message\);\s*\}/.test(imp));
+  // Lifted (household door), as for export.
+  assert.ok(/if \(r\.ok\) \{\s*setRefused\(r\.value\);\s*\} else if \(isHouseholdLocked\(r\)\) \{\s*setError\(t\("household\.locked\.body"\)\);\s*if \(household !== null\) household\.open\(\);\s*\} else \{\s*setError\(r\.message\);\s*\}/.test(imp), "a refused import leaves the screen; a household lock opens the one door");
   assert.ok(/onCancel=\{\(\) => setImportAsk\(false\)\}/.test(panel), "cancel sends nothing");
   assert.ok(/const locked = busy;/.test(panel));
   const shown = between(panel, "{refused !== null ? (", ") : null}");
   assert.ok(/refused\.length === 0/.test(shown) && /t\("settings\.backup\.allBack"\)/.test(shown), "an empty list means every item went back");
   assert.ok(/refused\.map\(/.test(shown) && /r\.domain/.test(shown) && /r\.item/.test(shown) && /r\.reason/.test(shown), "each refusal is painted");
+});
+
+test("a household lock: the hook keeps the wire subclass, and the stage opens the one household door for export and import", () => {
+  const c = code(hook);
+  assert.ok(/\{ ok: false; message: string; subclass: string \| null \}/.test(c), "a refusal carries the subclass the wire named, or null");
+  assert.equal((c.match(/subclass: r\.error\.subclass \?\? null/g) ?? []).length, 2, "both verbs keep the wire subclass");
+  assert.equal((c.match(/ok: false, message: [^}]*\}/g) ?? []).filter((s) => !/subclass:/.test(s)).length, 0, "every refusal names a subclass, null where the wire gave none");
+  const p = code(panel);
+  assert.ok(/import \{ isHouseholdLocked \} from "\.\.\/\.\.\/runtime\/authz-classify";/.test(p), "the one household classifier");
+  assert.ok(/import \{ useHouseholdModal \} from "\.\.\/household\/HouseholdModalHost";/.test(p) && (p.match(/useHouseholdModal\(\)/g) ?? []).length === 1, "the one household door");
+  assert.equal((p.match(/isHouseholdLocked\(r\)/g) ?? []).length, 3, "export, import and the time zone offer");
+  assert.equal((p.match(/household\.open\(\)/g) ?? []).length, 3, "the door opens only on a household lock");
+  assert.equal((p.match(/t\("household\.locked\.body"\)/g) ?? []).length, 3, "the one household line");
+  assert.ok(!/StepUpConfirm|HouseholdModal[^H]|acquire\(/.test(p.replace(/useHouseholdModal/g, "")), "no second door and no card of its own");
+});
+
+test("the import ask says what a restore replaces and what stays", () => {
+  const m = en.match(/"settings\.backup\.importAsk":\s*"([^"]*)"/);
+  assert.ok(m !== null);
+  assert.equal(
+    m[1],
+    "Put this backup back on the device? The settings, EQ, language and alarm in the backup replace the device's own. Outputs, zones, scenes and playlists the device already has stay, and nothing is removed. Anything the device refuses is listed here."
+  );
 });
 
 test("the strings exist, are ASCII, and carry no row id", () => {

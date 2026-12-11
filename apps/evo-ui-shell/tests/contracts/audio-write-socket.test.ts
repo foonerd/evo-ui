@@ -84,15 +84,16 @@ test("with a stored bearer, an Audio write is not sent on the seed socket", () =
   assert.ok(/const logicalOutputVerb = useCallback\([\s\S]*?await writeRequest\(DELIVERY_SHELF, requestType, \{/.test(options),
     "the three named-output verbs ride the write path through one site (logicalOutputVerb) on audio.delivery");
   assert.ok(/const zoneVerb = useCallback\([\s\S]*?await writeRequest\(ZONES_SHELF, requestType, \{/.test(options),
-    "the three zone verbs and the two zone EQ verbs ride the write path through one site (zoneVerb) on audio.zones");
+    "the three zone verbs and the three zone EQ verbs ride the write path through one site (zoneVerb) on audio.zones");
   assert.ok(/const sceneVerb = useCallback\([\s\S]*?await writeRequest\(ZONES_SHELF, requestType, \{/.test(options),
     "the three scene verbs ride the write path through one site (sceneVerb) on audio.zones");
-  assert.ok(/const setSleepTimer = useCallback\([\s\S]*?await writeRequest\(OPTIONS_SHELF, "options\.set_sleep_timer"/.test(options),
-    "the sleep timer rides the write path through one site (setSleepTimer) on audio.options, not through dispatchSetter");
-  assert.ok(/const alarmVerb = useCallback\([\s\S]*?await writeRequest\(ALARM_SHELF, requestType, \{/.test(options),
-    "alarm.set and alarm.clear ride the write path through one site (alarmVerb) on audio.alarm, not through dispatchSetter");
-  assert.equal((options.match(/await writeRequest\(/g) ?? []).length, 14,
-    "fourteen write sites: dispatchSetter, set_eq_band, select_mode, save / recall / delete preset, set_resampling, set_volume_normalization, outputVerb (the five delivery output verbs), logicalOutputVerb (the three named-output verbs, audio.delivery), zoneVerb (the three zone verbs and the two zone EQ verbs, audio.zones), sceneVerb (the three scene verbs, audio.zones), setSleepTimer (options.set_sleep_timer, audio.options), alarmVerb (alarm.set and alarm.clear, audio.alarm)");
+  // Alarms surface home (named, lifted with that row): the sleep timer and
+  // the alarm left this path for the Alarms hook, on the stored-bearer rule
+  // of the backup, timezone and updater writes. RED if either comes back.
+  assert.ok(!/setSleepTimer|options\.set_sleep_timer|alarmVerb|ALARM_SHELF|"alarm\./.test(options),
+    "neither the sleep timer nor the alarm rides the audio write path");
+  assert.equal((options.match(/await writeRequest\(/g) ?? []).length, 12,
+    "twelve write sites: dispatchSetter, set_eq_band, select_mode, save / recall / delete preset, set_resampling, set_volume_normalization, outputVerb (the five delivery output verbs), logicalOutputVerb (the three named-output verbs, audio.delivery), zoneVerb (the three zone verbs and the three zone EQ verbs, audio.zones), sceneVerb (the three scene verbs, audio.zones)");
   assert.ok(!/pluginRequest\(\s*transport,\s*OPTIONS_SHELF,\s*(requestType|"options\.(set_|save_|recall_|delete_))/.test(options),
     "no options write is sent by name on the seed socket");
   assert.ok(!/pluginRequest\(\s*transport,\s*COMPOSITION_SHELF/.test(options), "no composition write on the seed socket");

@@ -13,33 +13,39 @@
 // re-reads.
 //
 // A physical hw:N,M is never a choice here, and an id another painted
-// zone holds is not offered (the zone being edited may keep its own). No
-// EQ, no scene, no play, no volume on a zone. A refusal is shown under
-// this list.
+// zone holds is not offered (the zone being edited may keep its own). The
+// zone being edited carries its own stored EQ; there is no scene, no play
+// and no volume on a zone. A refusal is shown under this list.
 
 import { useState } from "preact/hooks";
-import { Pencil, Trash2 } from "lucide-preact";
+import { Pencil, Plus, Trash2 } from "lucide-preact";
 import type { LogicalOutput } from "./logical-output-verbs";
 import {
   ZONE_EQ_FREQ_MAX_HZ,
   ZONE_EQ_FREQ_MIN_HZ,
+  ZONE_EQ_FREQ_STEP_HZ,
   ZONE_EQ_GAIN_MAX_DB,
   ZONE_EQ_GAIN_MIN_DB,
+  ZONE_EQ_GAIN_STEP_DB,
   ZONE_EQ_Q_MAX,
   ZONE_EQ_Q_MIN,
+  ZONE_EQ_Q_STEP,
   addZonePayload,
   removeZonePayload,
   updateZonePayload,
   zoneChoices,
+  zoneEqAddBandPayload,
   zoneEqBandPayload,
   zoneEqEngagedPayload,
+  zoneEqRemoveBandPayload,
   type AddZonePayload,
   type RemoveZonePayload,
   type UpdateZonePayload,
   type Zone,
   type ZoneEqBand,
   type ZoneEqBandPayload,
-  type ZoneEqEngagedPayload
+  type ZoneEqEngagedPayload,
+  type ZoneEqRemoveBandPayload
 } from "./zone-verbs";
 import type { ZoneVerbResult } from "./useAudioOptions";
 import { ConfirmDialog } from "../../components/dialogs";
@@ -58,6 +64,7 @@ interface ZoneListProps {
    *  global EQ; selects no composition mode. */
   onSetEqEngaged: (payload: ZoneEqEngagedPayload) => Promise<ZoneVerbResult>;
   onSetEqBand: (payload: ZoneEqBandPayload) => Promise<ZoneVerbResult>;
+  onRemoveEqBand: (payload: ZoneEqRemoveBandPayload) => Promise<ZoneVerbResult>;
 }
 
 function toggle(list: ReadonlyArray<string>, id: string, on: boolean): string[] {
@@ -119,10 +126,13 @@ export function ZoneList(props: ZoneListProps) {
     }
   };
 
-  // The stored EQ on the zone being edited. The flag and each band send
-  // only when they change and are in range (the helper decides); the
-  // answer replaces the zone and the inputs follow it. A band writes on
-  // change (release), never per keystroke.
+  // The stored EQ on the zone being edited, with as many bands as the
+  // zone holds (1 to 31). The flag and each band send only when they
+  // change and are in range (the helper decides); Add band sends a flat
+  // band at the next index, Remove sends that band's index, and the last
+  // band stays. The answer, with the values the device kept, replaces the
+  // zone and the inputs follow it. A band writes on change (release),
+  // never per keystroke.
   const onEqEngaged = async (zone: Zone, engaged: boolean): Promise<void> => {
     const payload = zoneEqEngagedPayload(zone, engaged);
     if (payload === null) return;
@@ -139,6 +149,26 @@ export function ZoneList(props: ZoneListProps) {
     setBusy(true);
     setError(null);
     const r = await props.onSetEqBand(payload);
+    setBusy(false);
+    if (!r.ok) setError(r.message);
+  };
+
+  const onEqAddBand = async (zone: Zone): Promise<void> => {
+    const payload = zoneEqAddBandPayload(zone);
+    if (payload === null) return;
+    setBusy(true);
+    setError(null);
+    const r = await props.onSetEqBand(payload);
+    setBusy(false);
+    if (!r.ok) setError(r.message);
+  };
+
+  const onEqRemoveBand = async (zone: Zone, index: number): Promise<void> => {
+    const payload = zoneEqRemoveBandPayload(zone, index);
+    if (payload === null) return;
+    setBusy(true);
+    setError(null);
+    const r = await props.onRemoveEqBand(payload);
     setBusy(false);
     if (!r.ok) setError(r.message);
   };
@@ -278,13 +308,30 @@ export function ZoneList(props: ZoneListProps) {
                       return (
                         <li key={index} className="audio-zone-eq-band">
                           <span className="audio-zone-eq-band-name">{t("audioopt.zoneEqBand", { n: index + 1 })}</span>
-                          {field("freqHz", t("audioopt.zoneEqFreq"), ZONE_EQ_FREQ_MIN_HZ, ZONE_EQ_FREQ_MAX_HZ, 1)}
-                          {field("gainDb", t("audioopt.zoneEqGain"), ZONE_EQ_GAIN_MIN_DB, ZONE_EQ_GAIN_MAX_DB, 0.5)}
-                          {field("q", t("audioopt.zoneEqQ"), ZONE_EQ_Q_MIN, ZONE_EQ_Q_MAX, 0.1)}
+                          {field("freqHz", t("audioopt.zoneEqFreq"), ZONE_EQ_FREQ_MIN_HZ, ZONE_EQ_FREQ_MAX_HZ, ZONE_EQ_FREQ_STEP_HZ)}
+                          {field("gainDb", t("audioopt.zoneEqGain"), ZONE_EQ_GAIN_MIN_DB, ZONE_EQ_GAIN_MAX_DB, ZONE_EQ_GAIN_STEP_DB)}
+                          {field("q", t("audioopt.zoneEqQ"), ZONE_EQ_Q_MIN, ZONE_EQ_Q_MAX, ZONE_EQ_Q_STEP)}
+                          <button
+                            type="button"
+                            className="audio-eq-preset-btn"
+                            disabled={locked || zoneEqRemoveBandPayload(zone, index) === null}
+                            onClick={() => void onEqRemoveBand(zone, index)}
+                            title={t("audioopt.zoneEqRemoveBand")}
+                          >
+                            <Trash2 size={14} /> {t("audioopt.zoneEqRemoveBand")}
+                          </button>
                         </li>
                       );
                     })}
                   </ul>
+                  <button
+                    type="button"
+                    className="audio-eq-preset-btn"
+                    disabled={locked || zoneEqAddBandPayload(zone) === null}
+                    onClick={() => void onEqAddBand(zone)}
+                  >
+                    <Plus size={14} /> {t("audioopt.zoneEqAddBand")}
+                  </button>
                   <p className="audio-zone-no-choices">{t("audioopt.zoneEqStoredNote")}</p>
                 </div>
                 {/* end audio-zone-eq */}

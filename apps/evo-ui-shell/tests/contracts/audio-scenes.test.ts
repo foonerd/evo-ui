@@ -79,7 +79,9 @@ test("a scene answer decodes only when every zone decodes; otherwise it is a ref
   assert.deepEqual(s.zones[1]?.eq, flatZoneEq());
   assert.deepEqual(decodeSceneAnswer({ v: 1, scene: { name: "Empty", zones: [] } })?.zones, [], "an empty snapshot is a scene");
   assert.equal(decodeSceneAnswer({ v: 1, scene: { name: "Bad", zones: [wireHall, { id: "zone:2", name: "NoEq", logical_output_ids: ["logical:9"] }] } }), null, "one zone that does not decode: refusal");
-  assert.equal(decodeSceneAnswer({ v: 1, scene: { name: "Bad", zones: [wireHall, { ...wireHall, eq: { engaged: true, bands: wireEq.bands.slice(0, 9) } }] } }), null);
+  // Zone EQ bands (named, with that row): a zone holds 1 to 31 bands, so a
+  // zone with none is the one that does not decode.
+  assert.equal(decodeSceneAnswer({ v: 1, scene: { name: "Bad", zones: [wireHall, { ...wireHall, eq: { engaged: true, bands: [] } }] } }), null);
   assert.equal(decodeSceneAnswer({ v: 1, scene: { name: "", zones: [] } }), null, "no name, no scene");
   assert.equal(decodeSceneAnswer({ v: 1, scene: { name: "X" } }), null, "no zones list, no scene");
   assert.equal(decodeSceneAnswer({ v: 1 }), null);
@@ -122,9 +124,11 @@ test("the hook: scene.list is one read on audio.zones at connect after zone.list
 test("the write-socket pin: sceneVerb named on audio.zones", () => {
   // Sleep timer lift (named, accepted with that row): the count follows the
   // write-socket pin to 13; sceneVerb stays the named twelfth site.
-  // Alarm lift (named, accepted with that row): the count follows to 14.
-  assert.equal((code(hook).match(/await writeRequest\(/g) ?? []).length, 14);
-  assert.ok(/length, 14,/.test(socketPin), "the count is 14");
+  // Alarm lift (named, accepted with that row): the count followed to 14.
+  // Alarms surface home (named, lifted with that row): the sleep timer and
+  // the alarm left the audio write path; the count is 12, sceneVerb the last.
+  assert.equal((code(hook).match(/await writeRequest\(/g) ?? []).length, 12);
+  assert.ok(/length, 12,/.test(socketPin), "the count is 12");
   assert.ok(/const sceneVerb = useCallback\\\(\[\\s\\S\]\*\?await writeRequest\\\(ZONES_SHELF, requestType, \\\{/.test(socketPin), "the pin names sceneVerb on audio.zones");
   assert.ok(/sceneVerb \(the three scene verbs, audio\.zones\)/.test(socketPin));
 });

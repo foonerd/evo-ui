@@ -6,7 +6,9 @@
 // bearer bus, closed on unmount); with no bearer they stay on this hook's
 // anonymous seed socket. The seed socket is never given a bearer. Neither
 // verb is the audio write path, and neither touches the shared page
-// socket. Both sockets open on the first send and close on unmount.
+// socket. Both sockets open on the first send and close on unmount. A
+// refusal keeps the subclass the wire named, so the stage can tell a
+// household lock from any other refusal.
 
 import { useCallback, useEffect, useRef } from "preact/hooks";
 import { WsTransport } from "../../runtime/ws-transport";
@@ -26,7 +28,7 @@ import {
   type BackupRefusal
 } from "./backup";
 
-export type BackupResult<T> = { ok: true; value: T } | { ok: false; message: string };
+export type BackupResult<T> = { ok: true; value: T } | { ok: false; message: string; subclass: string | null };
 
 export interface SystemBackupState {
   exportBackup: () => Promise<BackupResult<Backup>>;
@@ -80,35 +82,35 @@ export function useSystemBackup(): SystemBackupState {
 
   const exportBackup = useCallback(async (): Promise<BackupResult<Backup>> => {
     const transport = writeTransport();
-    if (transport === null) return { ok: false, message: "Not connected to the device." };
+    if (transport === null) return { ok: false, message: "Not connected to the device.", subclass: null };
     let r: Awaited<ReturnType<typeof pluginRequest>>;
     try {
       r = await pluginRequest(transport, BACKUP_SHELF, BACKUP_VERBS.export, exportBackupPayload());
     } catch (err) {
-      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      return { ok: false, message: err instanceof Error ? err.message : String(err), subclass: null };
     }
     if (r.error !== undefined) {
-      return { ok: false, message: verbErrorMessage(r.error, "The device refused the export.") };
+      return { ok: false, message: verbErrorMessage(r.error, "The device refused the export."), subclass: r.error.subclass ?? null };
     }
     const backup = decodeExportAnswer(r.value);
-    if (backup === null) return { ok: false, message: "The device answered with no backup." };
+    if (backup === null) return { ok: false, message: "The device answered with no backup.", subclass: null };
     return { ok: true, value: backup };
   }, [writeTransport]);
 
   const importBackup = useCallback(async (backup: Backup): Promise<BackupResult<BackupRefusal[]>> => {
     const transport = writeTransport();
-    if (transport === null) return { ok: false, message: "Not connected to the device." };
+    if (transport === null) return { ok: false, message: "Not connected to the device.", subclass: null };
     let r: Awaited<ReturnType<typeof pluginRequest>>;
     try {
       r = await pluginRequest(transport, BACKUP_SHELF, BACKUP_VERBS.import, importBackupPayload(backup));
     } catch (err) {
-      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      return { ok: false, message: err instanceof Error ? err.message : String(err), subclass: null };
     }
     if (r.error !== undefined) {
-      return { ok: false, message: verbErrorMessage(r.error, "The device refused the import.") };
+      return { ok: false, message: verbErrorMessage(r.error, "The device refused the import."), subclass: r.error.subclass ?? null };
     }
     const refused = decodeImportAnswer(r.value);
-    if (refused === null) return { ok: false, message: "The device answered the import with nothing the glass can show." };
+    if (refused === null) return { ok: false, message: "The device answered the import with nothing the glass can show.", subclass: null };
     return { ok: true, value: refused };
   }, [writeTransport]);
 

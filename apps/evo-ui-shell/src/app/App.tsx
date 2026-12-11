@@ -107,7 +107,7 @@ import { HouseholdSurfaceGate } from "../features/household/HouseholdSurfaceGate
 import type { DiagnosticsSurfaceProps } from "../features/system/DiagnosticsSurface";
 import { OperationsSurface } from "../features/operations/OperationsSurface";
 import { SidebarSystemActions } from "../features/system/SidebarSystemActions";
-import { ComingSoonSurface } from "../features/system/ComingSoonSurface";
+import { AlarmsSurface } from "../features/alarms/AlarmsSurface";
 import { SoftwareUpdateSurface } from "../features/update/SoftwareUpdateSurface";
 import { useInFlightRegistry } from "../core/useInFlightRegistry";
 import {
@@ -128,6 +128,7 @@ import {
   type ListTextModeOverride
 } from "../components/ListTextModeControl";
 import { isLocaleId, setLocale, t, UI_LOCALE_SETTINGS_KEY } from "../runtime/i18n";
+import { useDeviceLanguage } from "../features/system/useDeviceLanguage";
 import { useLocale } from "../runtime/use-locale";
 import { rangeFill } from "../runtime/range-fill";
 import {
@@ -380,6 +381,10 @@ function AppShell({
   // reaches every list surface (Library, Queue, Favourites, Playlists),
   // and each tile follows its own key.
   useArtworkResolvedSubscription();
+  // The device's language, read once per shell load: when the glass can
+  // show it, it is the shell's language and ui.locale no longer switches
+  // the screen away from it.
+  const deviceLanguage = useDeviceLanguage();
   const client = useMemo(() => new GatewayClient(), []);
   const wsUrl = useMemo(() => {
     if (typeof window === "undefined") {
@@ -841,9 +846,11 @@ function AppShell({
       setTheme(runtimeTheme);
     }
     // Language rides the same fan-out as the theme: ui.locale changes
-    // reach every running session live through the settings stream.
+    // reach every running session live through the settings stream - while
+    // the device's language is unknown. Once the device has answered a
+    // language the glass can show, that language is the shell's.
     const runtimeLocale = payload.settings[UI_LOCALE_SETTINGS_KEY];
-    if (isLocaleId(runtimeLocale)) {
+    if (isLocaleId(runtimeLocale) && deviceLanguage.current === null) {
       setLocale(runtimeLocale);
     }
     const runtimeVolumeStep = payload.settings["playback.volume.step"];
@@ -1964,6 +1971,7 @@ function AppShell({
               activeSubPage={activeSubPage}
               onSubPageChange={setActiveSubPage}
               onOpenMultiroom={() => navigateToView("multiroom")}
+              onOpenUpdate={() => navigateToView("update")}
               diagnostics={diagnosticsData}
               resolveDomainIcon={resolveDomainIcon}
             />
@@ -1992,17 +2000,7 @@ function AppShell({
           ) : null}
 
           {activeView === "alarm" ? (
-            <ComingSoonSurface
-              title="Alarms and schedules"
-              lede="Wake-up alarms, sleep timers and recurring playback schedules for this device."
-              icon={<AlarmClock size={20} />}
-              planned={[
-                "Wake to a playlist or radio station at a set time",
-                "Sleep timer that fades out and stops playback",
-                "Recurring weekday and weekend schedules",
-                "Several independent alarms, each enabled on its own"
-              ]}
-            />
+            <AlarmsSurface />
           ) : null}
 
           {activeView === "update" ? (

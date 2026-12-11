@@ -38,6 +38,7 @@ import { HouseholdSettingsRow } from "../household/HouseholdSettingsRow";
 import { HouseholdSurfaceGate } from "../household/HouseholdSurfaceGate";
 import { NetworkLanding } from "../network/NetworkLanding";
 import { SmbServerSurface } from "../sources/SmbServerSurface";
+import { CastGroup } from "../cast/CastGroup";
 import {
   Activity,
   Archive,
@@ -144,6 +145,10 @@ interface SystemSurfaceProps {
    *  surface. Settings -> Multi-room is a shortcut into that surface
    *  rather than duplicating its content inside Settings. */
   onOpenMultiroom: () => void;
+  /** Navigate the top-level shell to the Software update view.
+   *  Settings -> System -> Updates is a shortcut into that view, not a
+   *  second updater: there is one updater path. */
+  onOpenUpdate: () => void;
   /** Live diagnostics data for the System surface's Diagnostics
    *  stage - connection, runtime, event-stream and command-log. */
   diagnostics: DiagnosticsSurfaceProps;
@@ -172,6 +177,7 @@ export function SystemSurface({
   activeSubPage,
   onSubPageChange,
   onOpenMultiroom,
+  onOpenUpdate,
   diagnostics,
   resolveDomainIcon
 }: SystemSurfaceProps) {
@@ -192,7 +198,9 @@ export function SystemSurface({
       audio: canUseSettings ? "partial" : "coming",
       // Multi-room is not finished: partial, not available.
       "multi-room": "partial",
-      cast: "coming",
+      // Cast is partial: the DLNA / UPnP renderer is live; the other
+      // ecosystems are not yet available.
+      cast: "partial",
       sources: "coming",
       "file-sharing": "available",
       // Network follows the runtime's capability stamp: supported is
@@ -280,6 +288,7 @@ export function SystemSurface({
           settingsRevision={settingsRevision}
           streamOpen={streamOpen}
           onOpenMultiroom={onOpenMultiroom}
+          onOpenUpdate={onOpenUpdate}
           diagnostics={diagnostics}
           resolveDomainIcon={resolveDomainIcon}
         />
@@ -446,6 +455,7 @@ interface GroupContentProps {
   settingsRevision: number | null;
   streamOpen: boolean;
   onOpenMultiroom: () => void;
+  onOpenUpdate: () => void;
   diagnostics: DiagnosticsSurfaceProps;
   resolveDomainIcon: DomainIconResolver;
 }
@@ -498,7 +508,6 @@ function GroupContent(props: GroupContentProps) {
           listing={[
             t("settings.library.item.scan"),
             t("settings.library.item.cue"),
-            t("settings.library.item.playlists"),
             t("settings.library.item.tags"),
             t("settings.library.item.routing")
           ]}
@@ -511,24 +520,11 @@ function GroupContent(props: GroupContentProps) {
           onViewModeChange={props.onCollectionViewModeChange}
         />
       ) : null}
-      {props.group === "cast" ? (
-        <PlaceholderGroup
-          summary={t("settings.cast.summary")}
-          listing={[
-            t("settings.cast.item.airplay"),
-            t("settings.cast.item.roon"),
-            t("settings.cast.item.spotify"),
-            t("settings.cast.item.musiccast"),
-            t("settings.cast.item.dlna"),
-            t("settings.cast.item.chromecast")
-          ]}
-        />
-      ) : null}
+      {props.group === "cast" ? <CastGroup /> : null}
       {props.group === "sources" ? (
         <PlaceholderGroup
           summary={t("settings.sources.summary")}
           listing={[
-            t("settings.sources.item.bluetooth"),
             t("settings.sources.item.radio"),
             t("settings.sources.item.podcasts")
           ]}
@@ -553,7 +549,7 @@ function GroupContent(props: GroupContentProps) {
         />
       ) : null}
       {props.group === "system" ? (
-        <SystemGroup diagnostics={props.diagnostics} />
+        <SystemGroup diagnostics={props.diagnostics} onOpenUpdate={props.onOpenUpdate} />
       ) : null}
       {props.group === "security" ? <SecurityGroup /> : null}
       {props.group === "activity" ? (
@@ -734,6 +730,7 @@ function AboutGroup({
         <dt>{t("settings.about.live")}</dt>
         <dd>{streamOpen ? t("settings.about.active") : t("settings.about.offline")}</dd>
       </dl>
+      <p className="feature-description settings-help">{t("settings.about.airplayNotice")}</p>
       <CreditsPanel />
     </>
   );
@@ -801,13 +798,16 @@ function systemStageSummary(
   if (id === "plugins") return t("settings.system.summary.lifecycle");
   if (id === "power") return t("settings.system.summary.power");
   if (id === "backup") return t("settings.system.summary.backup");
+  if (id === "updates") return t("settings.system.summary.updates");
   return t("settings.system.summary.planned");
 }
 
 function SystemGroup({
-  diagnostics
+  diagnostics,
+  onOpenUpdate
 }: {
   diagnostics: DiagnosticsSurfaceProps;
+  onOpenUpdate: () => void;
 }) {
   useLocale();
   const [activeStage, setActiveStage] =
@@ -854,6 +854,21 @@ function SystemGroup({
         <>
           {header}
           <BackupPanel />
+        </>
+      );
+    }
+    if (id === "updates") {
+      // The updater lives on the Software update view; this stage opens
+      // it and sends nothing itself.
+      return (
+        <>
+          {header}
+          <p className="audio-stage-note">{t("settings.system.updatesWhere")}</p>
+          <div className="audio-eq-preset-line">
+            <button type="button" className="audio-eq-preset-btn" onClick={onOpenUpdate}>
+              {t("settings.system.openUpdate")}
+            </button>
+          </div>
         </>
       );
     }

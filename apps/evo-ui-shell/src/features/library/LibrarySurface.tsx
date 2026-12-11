@@ -73,7 +73,7 @@ import type { TextOverflowMode } from "../../components/ScrollingText";
 import { useLibrary } from "./useLibrary";
 import { withoutAlbum } from "./forget-album";
 import { SUGGEST_PAUSE_MS } from "./suggest";
-import { searchVoiceDispatcher } from "./search-voice";
+import { searchVoiceDispatcher, voiceErrorLine } from "./search-voice";
 import { startVoiceInput, type VoiceSession } from "../../runtime/input/voice";
 import {
   formatFinishedAt,
@@ -567,28 +567,44 @@ export function LibrarySurface({
       setVoiceState({ kind: "idle" });
       return;
     }
-    const session = startVoiceInput(
+    // A refuse or a note ends the session: the recogniser is stopped first,
+    // then the handle is let go, so an idle mic is a stopped session and
+    // nothing is left listening. A status from a session the operator has
+    // already stopped paints nothing.
+    let session: VoiceSession | null = null;
+    let ended = false;
+    const endWith = (text: string): void => {
+      ended = true;
+      if (session !== null) session.stop();
+      if (voiceSession.current === session) voiceSession.current = null;
+      setVoiceState({ kind: "note", text });
+    };
+    session = startVoiceInput(
       searchVoiceDispatcher(onVoiceSearch),
       (status) => {
+        if (voiceSession.current !== session && session !== null && !ended) return;
         if (status.kind === "unsupported") {
-          voiceSession.current = null;
-          setVoiceState({ kind: "note", text: t("library.voiceUnsupported") });
+          endWith(t("library.voiceUnsupported"));
         } else if (status.kind === "started") {
-          setVoiceState({ kind: "listening" });
+          if (!ended) setVoiceState({ kind: "listening" });
         } else if (status.kind === "no_match") {
-          setVoiceState({ kind: "note", text: t("library.voiceNoMatch", { text: status.text }) });
+          endWith(t("library.voiceNoMatch", { text: status.text }));
         } else if (status.kind === "dispatched" && status.verb.kind !== "search") {
-          setVoiceState({ kind: "note", text: t("library.voiceHint") });
+          endWith(t("library.voiceHint"));
         } else if (status.kind === "error") {
-          voiceSession.current = null;
-          setVoiceState({ kind: "note", text: status.message });
+          const line = voiceErrorLine(status.message, window.isSecureContext);
+          endWith(t(line.key, line.params));
         } else if (status.kind === "stopped") {
-          voiceSession.current = null;
+          if (voiceSession.current === session) voiceSession.current = null;
           setVoiceState((cur) => (cur.kind === "listening" ? { kind: "idle" } : cur));
         }
       }
     );
-    voiceSession.current = session;
+    if (ended) {
+      session.stop();
+    } else {
+      voiceSession.current = session;
+    }
   }, [onVoiceSearch, stopVoice]);
   useEffect(() => () => stopVoice(), [stopVoice]);
   const sourceDisplayName = useCallback(

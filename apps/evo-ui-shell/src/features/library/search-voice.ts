@@ -31,3 +31,20 @@ export function searchVoiceDispatcher(onSearch: (query: string) => void): VerbDi
     }
   };
 }
+
+/** The line a recognition error paints, never the bare browser code.
+ *  not-allowed (and service-not-allowed) on a page that is not a secure
+ *  context is the browser keeping the microphone off an insecure page; on
+ *  a secure page it is the browser not allowing the microphone. Any other
+ *  error names its code inside a sentence. */
+export type VoiceErrorLine = {
+  key: "library.voiceInsecure" | "library.voiceNotAllowed" | "library.voiceError";
+  params?: { code: string };
+};
+
+export function voiceErrorLine(code: string, secureContext: boolean): VoiceErrorLine {
+  if (code === "not-allowed" || code === "service-not-allowed") {
+    return secureContext ? { key: "library.voiceNotAllowed" } : { key: "library.voiceInsecure" };
+  }
+  return { key: "library.voiceError", params: { code } };
+}

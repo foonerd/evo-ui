@@ -60,7 +60,7 @@ const wireEq = { engaged: false, bands: Array.from({ length: 10 }, () => ({ freq
 test("the shelf and the four verbs; the payloads carry exactly what the order names", () => {
   assert.equal(ZONES_SHELF, "audio.zones");
   // Zone EQ lift (named, accepted with that row): the two EQ verbs join the set.
-  assert.deepEqual(ZONE_VERBS, { list: "zone.list", add: "zone.add", update: "zone.update", remove: "zone.remove", setEqEngaged: "zone.set_eq_engaged", setEqBand: "zone.set_eq_band" });
+  assert.deepEqual(ZONE_VERBS, { list: "zone.list", add: "zone.add", update: "zone.update", remove: "zone.remove", setEqEngaged: "zone.set_eq_engaged", setEqBand: "zone.set_eq_band", removeEqBand: "zone.remove_eq_band" });
   assert.deepEqual(addZonePayload("  Hall ", ["logical:1", "logical:2"]), { name: "Hall", logical_output_ids: ["logical:1", "logical:2"] });
   assert.deepEqual(Object.keys(addZonePayload("Hall", ["logical:1"]) ?? {}), ["name", "logical_output_ids"]);
   assert.equal(addZonePayload("   ", ["logical:1"]), null, "an empty name is never sent");
@@ -189,8 +189,16 @@ test("the plugin's zone requests read v + name + logical_output_ids, v + id (+ n
   assert.ok(/\bid: String/.test(rem) && !/name|logical_output_ids/.test(rem));
   assert.ok(/struct ZoneResponse \{\s*v: u32,\s*zone: Zone,\s*\}/.test(s));
   assert.ok(/struct ZoneListResponse \{\s*v: u32,\s*zones: Vec<Zone>,\s*\}/.test(s));
-  // Zone EQ lift (named, accepted with that row): the stocking carries six.
-  // Scene lift (named, accepted with that row): the four scene verbs follow
-  // them on the same stocking.
-  assert.ok(/"zone\.add",\s*"zone\.update",\s*"zone\.remove",\s*"zone\.list",\s*"zone\.set_eq_engaged",\s*"zone\.set_eq_band",\s*"scene\.save",\s*"scene\.list",\s*"scene\.recall",\s*"scene\.remove",?\s*\]/.test(s), "the four zone verbs, the two EQ verbs and the four scene verbs are the audio.zones stocking");
+  // Zone EQ lift (named, accepted with that row): the stocking carries the
+  // zone EQ verbs. Scene lift (named, accepted with that row): the scene
+  // verbs follow them on the same stocking. The device stocks the list
+  // below, in this order: zone.remove_eq_band beside the two EQ verbs, and
+  // scene.get / scene.put (a scene read whole, a scene stored as given)
+  // among the scene verbs. The glass sends zone.remove_eq_band from the
+  // zone EQ (./audio-zone-eq.test.ts) and neither scene verb.
+  assert.ok(/"zone\.add",\s*"zone\.update",\s*"zone\.remove",\s*"zone\.list",\s*"zone\.set_eq_engaged",\s*"zone\.set_eq_band",\s*"zone\.remove_eq_band",\s*"scene\.save",\s*"scene\.list",\s*"scene\.get",\s*"scene\.put",\s*"scene\.recall",\s*"scene\.remove",?\s*\]/.test(s), "the four zone verbs, the three EQ verbs and the six scene verbs are the audio.zones stocking");
+  for (const f of ["zone-verbs.ts", "scene-verbs.ts"]) {
+    const glass = readFileSync(join(here, "..", "..", "src", "features", "audio", f), "utf8");
+    assert.ok(!/"scene\.get"|"scene\.put"/.test(glass), f + " sends neither scene.get nor scene.put");
+  }
 });

@@ -18,12 +18,21 @@
 //   - while broken (or src is null) we render `fallback` (a placeholder
 //     glyph / gradient), never a broken-image box.
 //
-// This does NOT retry or re-resolve on its own - that policy (bounded
-// self-heal, refresh=1 on manual Refresh) lives in the owning surface,
-// which drives recovery by handing CoverImg a new src.
+// A failed load stays failed until src changes, unless the owner asks for
+// `retry`: the now-playing hero and the stage do, because the first lookup
+// of an album the device has not seen yet can 404 while it enriches and
+// the same URL answers a few seconds later. They try the same src again a
+// bounded number of times (./cover-retry.ts) by remounting the <img>; the
+// URL never changes. Browse tiles and queue rows do not ask for it.
 
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useReducer } from "preact/hooks";
 import type { ComponentChildren } from "preact";
+import {
+  coverImgKey,
+  coverLoadReduce,
+  coverLoadStart,
+  coverRetryDelayMs
+} from "./cover-retry";
 
 interface CoverImgProps {
   /** Resolved artwork URL, or null when there is nothing to show. */
@@ -33,27 +42,38 @@ interface CoverImgProps {
   /** Rendered when src is null OR the image failed to load. Defaults to
    *  nothing (surfaces that paint their own placeholder behind the img). */
   fallback?: ComponentChildren;
+  /** Try a failed src again, a bounded number of times. */
+  retry?: boolean;
 }
 
-export function CoverImg({ src, className, alt = "", fallback = null }: CoverImgProps) {
-  const [broken, setBroken] = useState(false);
-  // Any src change is a fresh load attempt - clear the broken flag so the
-  // new URL can render and try again.
+export function CoverImg({ src, className, alt = "", fallback = null, retry }: CoverImgProps) {
+  const [stored, dispatch] = useReducer(coverLoadReduce, src, coverLoadStart);
+  // Any src change is a fresh load attempt from a fresh count, painted at
+  // once: the render does not wait for the stored state to catch up.
+  const state = stored.src === src ? stored : coverLoadStart(src);
   useEffect(() => {
-    setBroken(false);
+    dispatch({ type: "src", src });
   }, [src]);
+  // One pending try at a time; cleared when the state moves or on unmount.
+  useEffect(() => {
+    const wait = coverRetryDelayMs(state, retry === true);
+    if (wait === null) return;
+    const id = window.setTimeout(() => dispatch({ type: "retry" }), wait);
+    return () => window.clearTimeout(id);
+  }, [state, retry]);
 
-  if (src === null || broken) {
+  if (state.src === null || state.broken) {
     return <>{fallback}</>;
   }
   return (
     <img
-      key={src}
+      key={coverImgKey(state)}
       className={className}
-      src={src}
+      src={state.src}
       alt={alt}
       loading="lazy"
-      onError={() => setBroken(true)}
+      onLoad={() => dispatch({ type: "load" })}
+      onError={() => dispatch({ type: "error" })}
     />
   );
 }

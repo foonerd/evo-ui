@@ -1,4 +1,4 @@
-// alarm - the two alarm verbs on shelf audio.alarm, the set payload, the
+// alarm - the alarm verbs on shelf audio.alarm, the set payload, the
 // decoders for what they answer, and the weekday draft.
 //
 // One alarm: the weekdays the operator names, a local time, and a
@@ -7,15 +7,18 @@
 // time as HH:MM, the hour 00 through 23 and the minute 00 through 59;
 // the playlist name trimmed. An empty list, a day named twice, a token
 // outside the seven, a time that is not HH:MM, or a name empty once
-// trimmed is never sent. Clear sends { } (the hook adds v). There is no
-// read: the glass shows the alarm a set answered, or none.
+// trimmed is never sent. Clear sends { } (the hook adds v). The read,
+// alarm.get { v: 1 }, answers the alarm the device has stored, or none.
 
 export const ALARM_SHELF = "audio.alarm";
 
 export const ALARM_VERBS = {
   set: "alarm.set",
-  clear: "alarm.clear"
+  clear: "alarm.clear",
+  get: "alarm.get"
 } as const;
+
+export const ALARM_READ_PAYLOAD = { v: 1 } as const;
 
 export const ALARM_WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 export type AlarmWeekday = (typeof ALARM_WEEKDAYS)[number];
@@ -86,4 +89,14 @@ export function decodeAlarmAnswer(raw: unknown): Alarm | null {
 export function decodeAlarmCleared(raw: unknown): true | null {
   if (!isObject(raw)) return null;
   return raw["status"] === "ok" ? true : null;
+}
+
+/** The read answer: { v, alarm: { weekdays, time, playlist_name } } is
+ *  that alarm, { v, alarm: null } is none, and anything else is null - an
+ *  answer that is not one is not "no alarm". */
+export function decodeAlarmRead(raw: unknown): { alarm: Alarm | null } | null {
+  if (!isObject(raw) || !("alarm" in raw)) return null;
+  if (raw["alarm"] === null) return { alarm: null };
+  const alarm = decodeAlarmAnswer(raw);
+  return alarm === null ? null : { alarm };
 }

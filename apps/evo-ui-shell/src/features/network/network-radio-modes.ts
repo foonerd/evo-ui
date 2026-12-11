@@ -8,7 +8,7 @@
 // profile, or whose ip4 method is shared - never from the interface name.
 // The home station is chosen only after that row is set aside.
 
-import { deviceConnected, type DeviceTableRow, type WifiDeviceRow } from "./network-nm-decoders.ts";
+import { deviceConnected, type DeviceTableRow, type NetworkIntent, type WifiDeviceRow } from "./network-nm-decoders.ts";
 
 /** The device's default hotspot profile name when the intent leaves
  *  fallback.hotspot_connection_name blank. */
@@ -42,6 +42,33 @@ export function isVirtualApIfname(ifname: string): boolean {
  *  access-point one. */
 export function stationRadioIfnames(devices: ReadonlyArray<{ ifname: string }>): string[] {
   return devices.map((d) => d.ifname).filter((n) => !isVirtualApIfname(n));
+}
+
+/** The station radio choice: the intent with wifi.ifname set, and nothing
+ *  else changed. */
+export function withStationRadio(intent: NetworkIntent, ifname: string): NetworkIntent {
+  return { ...intent, wifi: { ...intent.wifi, ifname } };
+}
+
+/** The access-point radio choice: the intent with fallback.hotspot_ifname
+ *  set, and nothing else changed - wifi.ifname is never rewritten here.
+ *  An empty name lets the player choose. */
+export function withApRadio(intent: NetworkIntent, ifname: string): NetworkIntent {
+  return { ...intent, fallback: { ...intent.fallback, hotspot_ifname: ifname } };
+}
+
+/** The access-point select's choices: "" (the player chooses) first, then
+ *  each radio that lists the ap mode (the virtual access-point interface is
+ *  not a radio), then the saved name when that list lacks it, so it shows
+ *  and can be cleared. */
+export function apRadioChoices(devices: ReadonlyArray<WifiDeviceRow>, saved: string): string[] {
+  const radios = devices
+    .filter((d) => listsAp(d) && !d.isVirtualAp && !isVirtualApIfname(d.ifname))
+    .map((d) => d.ifname);
+  const out = ["", ...radios.filter((n, i, a) => a.indexOf(n) === i)];
+  const keep = saved.trim();
+  if (keep.length > 0 && !out.includes(keep)) out.push(keep);
+  return out;
 }
 
 export function hotspotConnectionName(configured: string): string {

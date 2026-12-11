@@ -38,9 +38,12 @@ import {
   findHotspotRow,
   findStationRow,
   hotspotConnectionName,
+  apRadioChoices,
   isVirtualApIfname,
   radioMode,
-  stationRadioIfnames
+  stationRadioIfnames,
+  withApRadio,
+  withStationRadio
 } from "./network-radio-modes";
 import {
   bandLabel,
@@ -436,6 +439,9 @@ function AdvancedTile({ link }: { link: Link }): JSX.Element {
   const stationIntent = radioValue === intent.wifi.ifname
     ? intent
     : { ...intent, wifi: { ...intent.wifi, ifname: radioValue } };
+  // The access-point radio: "" lets the player choose. Saved on the intent
+  // itself, so this select never rewrites wifi.ifname.
+  const apChoices = apRadioChoices(link.devices, intent.fallback.hotspot_ifname);
 
   const applyRadio = (patch: Partial<NetworkIntent["radio_policy"]>): void => {
     void link.saveAndApply({ ...stationIntent, radio_policy: { ...rp, ...patch } });
@@ -475,7 +481,17 @@ function AdvancedTile({ link }: { link: Link }): JSX.Element {
           ariaLabel={t("settings.network.preferredRadio")}
           value={radioValue}
           options={physical.map((r) => ({ value: r, label: r }))}
-          onChange={(v) => link.saveAndApply({ ...stationIntent, wifi: { ...stationIntent.wifi, ifname: v } })}
+          onChange={(v) => link.saveAndApply(withStationRadio(intent, v))}
+        />
+      </div>
+      <div className="net-adv-row">
+        <span>{t("settings.network.apRadio")}</span>
+        <EvoSelect
+          ariaLabel={t("settings.network.apRadio")}
+          value={intent.fallback.hotspot_ifname}
+          disabled={apChoices.length <= 1}
+          options={apChoices.map((r) => ({ value: r, label: r === "" ? t("settings.network.apRadioAuto") : r }))}
+          onChange={(v) => link.saveAndApply(withApRadio(intent, v))}
         />
       </div>
       <div className="net-adv-row">

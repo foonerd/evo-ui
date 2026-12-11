@@ -129,6 +129,7 @@ export function PlaybackSurface({
     next,
     previous,
     seek,
+    canSeek,
     setVolume,
     setMute,
     setRepeat,
@@ -378,6 +379,7 @@ export function PlaybackSurface({
             <CoverImg
               className="playback-hero-art-img"
               src={track?.artworkUrl ?? null}
+              retry
               fallback={<HeartbeatMark />}
             />
             {/* Codec chip + rate/depth detail. Both come from
@@ -572,9 +574,9 @@ export function PlaybackSurface({
           max={100}
           step={0.1}
           value={pendingSeekPercent ?? progressPercent}
-          disabled={busy || durationMs === null || durationMs <= 0}
+          disabled={busy || !canSeek || durationMs === null || durationMs <= 0}
           onChange={(event) => {
-            if (durationMs === null || durationMs <= 0) {
+            if (!canSeek || durationMs === null || durationMs <= 0) {
               return;
             }
             const percent = Number((event.currentTarget as HTMLInputElement).value);
