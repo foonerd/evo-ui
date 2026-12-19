@@ -122,7 +122,13 @@ import {
   classifyRosterSnapResult,
   decodeReconnectOutcome,
   decodePeerPresence,
+  decodeGroupStructure,
+  memberDelayNames,
+  memberDelayPayload,
+  memberGroupNames,
+  type ClockTopology,
   type DeviceRole,
+  type MemberDelayEntry,
   type PeerPresence,
   type PresenceState,
   type ReconnectOutcome,
@@ -176,6 +182,24 @@ export interface GroupSummary {
    *  multi-room plugin reads it every frame; changes take effect
    *  on the next frame without plugin reload. */
   leaderMs: number;
+  /** Group ids of the member groups, from member_groups - never device
+   *  ids; memberDeviceIds stays the device list. Empty when absent. */
+  memberGroupIds: ReadonlyArray<string>;
+  /** The name to show for each member group, from the groups already on
+   *  the page; a member group not loaded has no entry and shows its id. */
+  memberGroupNameById: ReadonlyMap<string, string>;
+  /** The clock shape the framework derives for the group; flat_fanout
+   *  when absent or unknown. */
+  clockTopology: ClockTopology;
+  /** Every stored member delay, in record order (devices, then member
+   *  groups). On playback, this device applies its own stored device delay;
+   *  a group-kind delay is the parent delay for the devices in that member
+   *  group, and is not added as this device's own delay. */
+  memberDelays: ReadonlyArray<MemberDelayEntry>;
+  /** The name to show for each delay entry, keyed by memberDelayKey: a
+   *  device from the domain members, a group from the groups already on the
+   *  page; an entry with no loaded name has no key and shows its id. */
+  memberDelayNameByKey: ReadonlyMap<string, string>;
 }
 
 export type ConnectionKind =
@@ -499,6 +523,23 @@ export interface MultiroomState {
   /** Set the per-group latency budget in milliseconds. Range
    *  10..=5000. Multi-room plugin reads it every frame. */
   setGroupLeaderMs: (groupId: string, leaderMs: number) => Promise<GroupActionResult>;
+  /** Set one listed member's stored delay through set_member_delay
+   *  (group_id, member_kind, member_id, delay_ms). The draft is sent only
+   *  when it is a whole number from 0 through 2000. */
+  setMemberDelay: (groupId: string, kind: string, memberId: string, draft: string) => Promise<GroupActionResult>;
+  /** Admit an existing group as a member group (add_member_group with
+   *  group_id and member_group_id). The steward refuses a second parent or
+   *  a third level; the refusal comes back as the result message. */
+  addMemberGroup: (groupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+  /** Release a member group from a group (remove_member_group with
+   *  group_id and member_group_id). The member group itself stays; it is
+   *  not deleted. */
+  releaseMemberGroup: (groupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+  /** Move a member group out of this group into the chosen group
+   *  (move_member_group with from_group_id, to_group_id and
+   *  member_group_id). The steward refuses a second parent or a third
+   *  level; the refusal comes back as the result message. */
+  moveMemberGroup: (groupId: string, toGroupId: string, memberGroupId: string) => Promise<GroupActionResult>;
   /** Operator-gestured 5-carrier reconnect storm. 30 s blocking;
    *  resolves on first-carrier success or exhaustion. UI should
    *  wrap with a HeartbeatPanel progress affordance. */
@@ -816,14 +857,16 @@ export function useMultiroomState(): MultiroomState {
   const runGroupOp = async (
     op: string,
     payload: Record<string, unknown>
-  ): Promise<{ ok: true; value: unknown } | { ok: false; message: string }> => {
+  ): Promise<{ ok: true; value: unknown } | { ok: false; message: string; subclass: string }> => {
     const transport = transportRef.current;
     if (transport === null) {
-      return { ok: false, message: t("multiroom.err.notConnected") };
+      return { ok: false, message: t("multiroom.err.notConnected"), subclass: "" };
     }
     const result = await transport.dispatch(op, payload);
     if (result.error !== undefined) {
-      return { ok: false, message: humaniseGroupError(op, result.error) };
+      // The wire subclass rides beside the sentence so one op can say its
+      // own refusal without naming the op a second time.
+      return { ok: false, message: humaniseGroupError(op, result.error), subclass: (result.error.subclass ?? "").toLowerCase() };
     }
     try {
       const refreshed = await refreshAll(transport);
@@ -909,6 +952,44 @@ export function useMultiroomState(): MultiroomState {
         device_id: deviceId
       });
       return result.ok ? { ok: true } : result;
+    },
+    []
+  );
+
+  const addMemberGroup = useCallback(
+    async (groupId: string, memberGroupId: string): Promise<GroupActionResult> => {
+      const result = await runGroupOp("add_member_group", {
+        group_id: groupId,
+        member_group_id: memberGroupId
+      });
+      return result.ok ? { ok: true } : result;
+    },
+    []
+  );
+
+  const releaseMemberGroup = useCallback(
+    async (groupId: string, memberGroupId: string): Promise<GroupActionResult> => {
+      const result = await runGroupOp("remove_member_group", {
+        group_id: groupId,
+        member_group_id: memberGroupId
+      });
+      return result.ok ? { ok: true } : result;
+    },
+    []
+  );
+
+  const moveMemberGroup = useCallback(
+    async (groupId: string, toGroupId: string, memberGroupId: string): Promise<GroupActionResult> => {
+      const result = await runGroupOp("move_member_group", {
+        from_group_id: groupId,
+        to_group_id: toGroupId,
+        member_group_id: memberGroupId
+      });
+      if (result.ok) return { ok: true };
+      // A member group the steward would not move (a second parent, a third
+      // level): say so plainly; the add's sentence is not this one.
+      if (result.subclass === "group_member_refused") return { ok: false, message: t("multiroom.err.groupNotMoved") };
+      return { ok: false, message: result.message };
     },
     []
   );
@@ -1107,6 +1188,18 @@ export function useMultiroomState(): MultiroomState {
     []
   );
 
+  const setMemberDelay = useCallback(
+    async (groupId: string, kind: string, memberId: string, draft: string): Promise<GroupActionResult> => {
+      const payload = memberDelayPayload(groupId, kind, memberId, draft);
+      if (payload === null) {
+        return { ok: false, message: t("multiroom.memberDelayInvalid") };
+      }
+      const result = await runGroupOp("set_member_delay", payload);
+      return result.ok ? { ok: true } : result;
+    },
+    []
+  );
+
   const reconnectPeer = useCallback(
     async (deviceId: string): Promise<ReconnectResult> => {
       const transport = transportRef.current;
@@ -1154,6 +1247,10 @@ export function useMultiroomState(): MultiroomState {
     setDeviceRole,
     clearDeviceRole,
     setGroupLeaderMs,
+    setMemberDelay,
+    addMemberGroup,
+    releaseMemberGroup,
+    moveMemberGroup,
     reconnectPeer
   };
 }
@@ -1294,7 +1391,12 @@ function toGroupSummaries(snapshot: Snapshot): GroupSummary[] {
     // value); NOT used for operator-facing labels anymore.
     sourceHostDeviceId: snapshot.sourceHostByGroup.get(g.groupId) ?? null,
     pinnedSourceHostDeviceId: g.pinnedSourceHostDeviceId,
-    leaderMs: g.leaderMs
+    leaderMs: g.leaderMs,
+    memberGroupIds: g.memberGroupIds,
+    memberGroupNameById: memberGroupNames(g.memberGroupIds, snapshot.groups),
+    clockTopology: g.clockTopology,
+    memberDelays: g.memberDelays,
+    memberDelayNameByKey: memberDelayNames(g.memberDelays, snapshot.domainMembers, snapshot.groups)
   }));
 }
 
@@ -1319,6 +1421,11 @@ function humaniseGroupError(
 
   if (subclass === "plugins_admin_not_granted" || code.includes("permission") || msg.includes("not granted")) {
     return t("multiroom.err.noPermissionRefresh");
+  }
+  // A member group the steward would not admit (a second parent, a third
+  // level): say so plainly, before any guess from the message text.
+  if (subclass === "group_member_refused") {
+    return t("multiroom.err.groupNotAdmitted");
   }
   if (
     subclass === "device_not_responding" ||
@@ -1462,6 +1569,9 @@ interface GroupEntry {
   /** Per-group latency budget in ms; defaults to 200 if the
    *  framework substrate has not yet stamped the field. */
   leaderMs: number;
+  memberGroupIds: string[];
+  clockTopology: ClockTopology;
+  memberDelays: MemberDelayEntry[];
 }
 
 async function refreshAll(transport: WsTransport): Promise<Snapshot> {
@@ -1611,6 +1721,9 @@ function decodeGroups(raw: unknown): GroupEntry[] {
     // the field the UI renders for the "Leader of <group>" badge.
     // Null only when the group has zero members.
     const effectiveLeaderDeviceId = stringField(entry, "effective_leader");
+    // member_groups, clock_topology and member_delays: read only, never
+    // mixed into the device list above.
+    const structure = decodeGroupStructure(entry);
     out.push({
       groupId,
       displayName,
@@ -1620,7 +1733,10 @@ function decodeGroups(raw: unknown): GroupEntry[] {
       // GroupStore leader_ms: a u32 stamped
       // by the framework. Default 200 if the field is missing
       // (older binary without the schema extension).
-      leaderMs: numberField(entry, "leader_ms") ?? 200
+      leaderMs: numberField(entry, "leader_ms") ?? 200,
+      memberGroupIds: structure.memberGroupIds,
+      clockTopology: structure.clockTopology,
+      memberDelays: structure.memberDelays
     });
   }
   return out;

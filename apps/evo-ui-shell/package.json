@@ -1,6 +1,6 @@
 {
   "name": "@evo/ui-shell",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "private": true,
   "description": "evo UI shell scaffold for gateway bootstrap delivery.",
   "type": "module",

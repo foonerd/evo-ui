@@ -28,6 +28,7 @@ import {
 } from "lucide-preact";
 import { HeartbeatOverlay } from "../../app/components/HeartbeatOverlay";
 import { HeartbeatPanel } from "../../app/components/HeartbeatPanel";
+import { EvoSelect } from "../../components/EvoSelect";
 import {
   useMultiroomState,
   DEVICE_NAME_MAX_CHARS,
@@ -46,7 +47,7 @@ import {
   type RosterSnap,
   type SnapReason
 } from "./useMultiroomState";
-import { moveSelfTransition } from "./decoders";
+import { MEMBER_DELAY_MAX_MS, addableMemberGroups, emptyMemberGroupsHint, memberDelayKey, memberDelayPayload, memberGroupCandidates, memberGroupMoveTargets, memberGroupMoveTo, memberGroupStoredDelayMs, moveSelfTransition, parentGroupDelayMs, parentGroupName } from "./decoders";
 import type { DomainIconResolver } from "../../core/domain-icons";
 import type { ComponentChild } from "preact";
 import { t } from "../../runtime/i18n";
@@ -146,6 +147,10 @@ export function MultiroomSurface({
     setDeviceRole,
     clearDeviceRole,
     setGroupLeaderMs,
+    setMemberDelay,
+    addMemberGroup,
+    releaseMemberGroup,
+    moveMemberGroup,
     reconnectPeer
   } = useMultiroomState();
 
@@ -350,6 +355,10 @@ export function MultiroomSurface({
           onLeaveGroupView={() => onSubPageChange(null)}
           onSetRole={handleSetRole}
           setGroupLeaderMs={setGroupLeaderMs}
+          setMemberDelay={setMemberDelay}
+          addMemberGroup={addMemberGroup}
+          releaseMemberGroup={releaseMemberGroup}
+          moveMemberGroup={moveMemberGroup}
           onReconnect={(deviceId, displayName) => void handleReconnect(deviceId, displayName)}
           reconnectInFlightDeviceId={reconnectInFlight?.deviceId ?? null}
         />
@@ -1173,6 +1182,14 @@ interface GroupDetailViewProps {
    *  range 10..=5000 ms; multi-room plugin reads it every frame so
    *  changes take effect on the next frame without plugin reload. */
   setGroupLeaderMs: (groupId: string, leaderMs: number) => Promise<GroupActionResult>;
+  /** Set one listed member's stored delay (set_member_delay). */
+  setMemberDelay: (groupId: string, kind: string, memberId: string, draft: string) => Promise<GroupActionResult>;
+  /** Admit an existing group as a member group (add_member_group). */
+  addMemberGroup: (groupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+  /** Release a member group from this group (remove_member_group). */
+  releaseMemberGroup: (groupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+  /** Move a member group from this group to another (move_member_group). */
+  moveMemberGroup: (groupId: string, toGroupId: string, memberGroupId: string) => Promise<GroupActionResult>;
   /** Operator-gestured reconnect-storm trigger. Same shape as the
    *  domain-view callback; the group-detail member cards reuse the
    *  same button. */
@@ -1216,10 +1233,19 @@ function GroupDetailView({
   onLeaveGroupView,
   onSetRole,
   setGroupLeaderMs,
+  setMemberDelay,
+  addMemberGroup,
+  releaseMemberGroup,
+  moveMemberGroup,
   onReconnect,
   reconnectInFlightDeviceId
 }: GroupDetailViewProps) {
   useLocale();
+  // The other groups Add member offers; this group is never its own member,
+  // and a group that is already a member is not offered again. The
+  // candidate count lets an empty list say which empty it is.
+  const groupCandidates = memberGroupCandidates(allGroups, group.groupId);
+  const addableGroups = addableMemberGroups(groupCandidates, group.memberGroupIds);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState(group.displayName);
   const [renameError, setRenameError] = useState<string | null>(null);
@@ -1566,16 +1592,16 @@ function GroupDetailView({
             type="button"
             className="multiroom-create-group-button"
             onClick={() => setAddingMember(true)}
-            disabled={addingMember || soloDevices.length === 0 || opBusy !== null}
+            disabled={addingMember || (soloDevices.length === 0 && addableGroups.length === 0) || opBusy !== null}
             title={
-              soloDevices.length === 0
-                ? t("multiroom.noSoloToAdd")
-                : t("multiroom.addSoloTitle")
+              soloDevices.length === 0 && addableGroups.length === 0
+                ? t("multiroom.nothingToAdd")
+                : t("multiroom.addMemberTitle")
             }
-            aria-label={t("multiroom.addDeviceAria")}
+            aria-label={t("multiroom.addMemberTitle")}
           >
             <UserPlus size={14} />
-            <span>{t("multiroom.addDevice")}</span>
+            <span>{t("multiroom.addMember")}</span>
           </button>
           {group.pinnedSourceHostDeviceId !== null ? (
             <button
@@ -1674,6 +1700,9 @@ function GroupDetailView({
         <AddMemberForm
           soloDevices={soloDevices}
           onAdd={async (deviceId) => addGroupMember(group.groupId, deviceId)}
+          otherGroups={addableGroups}
+          candidateCount={groupCandidates.length}
+          onAddGroup={async (memberGroupId) => addMemberGroup(group.groupId, memberGroupId)}
           onClose={() => setAddingMember(false)}
         />
       ) : null}
@@ -1776,6 +1805,14 @@ function GroupDetailView({
         groupName={group.displayName}
         leaderMs={group.leaderMs}
         setGroupLeaderMs={setGroupLeaderMs}
+      />
+
+      <GroupStructure
+        group={group}
+        setMemberDelay={setMemberDelay}
+        releaseMemberGroup={releaseMemberGroup}
+        allGroups={allGroups}
+        moveMemberGroup={moveMemberGroup}
       />
 
       {memberEnvelopes.length === 0 ? (
@@ -1891,6 +1928,15 @@ function JoinGroupForm({ device, groups, onJoin, onClose }: JoinGroupFormProps) 
 interface AddMemberFormProps {
   soloDevices: ReadonlyArray<MultiroomCardEnvelope>;
   onAdd: (deviceId: string) => Promise<GroupActionResult>;
+  /** Every other group that is not already a member; this group is never
+   *  offered as its own member. */
+  otherGroups: ReadonlyArray<GroupSummary>;
+  /** How many other groups there are before already-members are dropped:
+   *  0 means there are no other groups; more than 0 with an empty
+   *  otherGroups means every other group is already a member. */
+  candidateCount: number;
+  /** Admit one of them as a member group (add_member_group). */
+  onAddGroup: (memberGroupId: string) => Promise<GroupActionResult>;
   onClose: () => void;
 }
 
@@ -1898,11 +1944,14 @@ interface AddMemberFormProps {
  *  "Add member" flow. Stays open after each successful add so the
  *  operator can chain multiple additions; closes on Cancel or when
  *  no solo devices remain. */
-function AddMemberForm({ soloDevices, onAdd, onClose }: AddMemberFormProps) {
+function AddMemberForm({ soloDevices, onAdd, otherGroups, candidateCount, onAddGroup, onClose }: AddMemberFormProps) {
   useLocale();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // A device choice: add_group_member only. The add writes the membership
+  // and no delay, so an added device reads 0; the solo-device section says
+  // so before any add.
   const add = async (deviceId: string): Promise<void> => {
     setBusyId(deviceId);
     setError(null);
@@ -1913,15 +1962,30 @@ function AddMemberForm({ soloDevices, onAdd, onClose }: AddMemberFormProps) {
     }
   };
 
+  // A group choice: add_member_group only. The steward may refuse it
+  // (a second parent, a third level); the refusal is shown below. The add
+  // writes the membership and no delay, so an added group reads 0; the
+  // groups section says so before any add.
+  const addGroup = async (memberGroupId: string): Promise<void> => {
+    setBusyId("group:" + memberGroupId);
+    setError(null);
+    const r = await onAddGroup(memberGroupId);
+    setBusyId(null);
+    if (!r.ok) {
+      setError(r.message);
+    }
+  };
+
   return (
     <div
       className="multiroom-create-group"
       role="dialog"
-      aria-label={t("multiroom.addDeviceAria")}
+      aria-label={t("multiroom.addMemberTitle")}
     >
       <span className="multiroom-create-group-label">
         {t("multiroom.soloInDomain")}
       </span>
+      <p className="feature-hint">{t("multiroom.addDeviceReadsZero")}</p>
       {soloDevices.length === 0 ? (
         <p className="feature-hint">{t("multiroom.noSoloAvailable")}</p>
       ) : (
@@ -1941,6 +2005,29 @@ function AddMemberForm({ soloDevices, onAdd, onClose }: AddMemberFormProps) {
                     {t("multiroom.thisDevice")}
                   </span>
                 ) : null}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <span className="multiroom-create-group-label">
+        {t("multiroom.groupsInDomain")}
+      </span>
+      <p className="feature-hint">{t("multiroom.addMemberGroupReadsZero")}</p>
+      {otherGroups.length === 0 ? (
+        <p className="feature-hint">{t(emptyMemberGroupsHint(candidateCount))}</p>
+      ) : (
+        <ul className="multiroom-create-group-picker">
+          {otherGroups.map((g) => (
+            <li key={"group:" + g.groupId}>
+              <button
+                type="button"
+                className="multiroom-create-group-pick"
+                onClick={() => void addGroup(g.groupId)}
+                disabled={busyId !== null}
+              >
+                <UserPlus size={14} />
+                <span>{g.displayName}</span>
               </button>
             </li>
           ))}
@@ -2152,6 +2239,245 @@ interface LeaderMsControlProps {
   groupName: string;
   leaderMs: number;
   setGroupLeaderMs: (groupId: string, leaderMs: number) => Promise<GroupActionResult>;
+}
+
+/** The stored member groups, clock shape and member delays of a group,
+ *  read from the group record. The list itself writes nothing.
+ *  Above the member groups, the one loaded group that holds this group is
+ *  named (parentGroupName); none, or two or more, show no line. Under that
+ *  line, the delay that parent stores for this group (parentGroupDelayMs);
+ *  0 when none is stored, and no line when two are.
+ *  The only writes are three controls: the delay control on each delay entry
+ *  (MemberDelayControl) sends set_member_delay for that member, 0 through
+ *  2000 ms; Release on each member group (MemberGroupRelease) sends
+ *  remove_member_group, which releases that group and does not delete it;
+ *  Move on each member group (MemberGroupMove) sends move_member_group, which
+ *  takes that group out of this group and into the group the operator chose.
+ *  On playback, this device applies its own stored device delay;
+ *  a group-kind delay is the parent delay for the devices in that member
+ *  group, and is not added as this device's own delay. */
+function GroupStructure({
+  group,
+  setMemberDelay,
+  releaseMemberGroup,
+  allGroups,
+  moveMemberGroup
+}: {
+  group: GroupSummary;
+  setMemberDelay: (groupId: string, kind: string, memberId: string, draft: string) => Promise<GroupActionResult>;
+  releaseMemberGroup: (groupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+  allGroups: ReadonlyArray<GroupSummary>;
+  moveMemberGroup: (groupId: string, toGroupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+}) {
+  const parentName = parentGroupName(allGroups, group.groupId);
+  const parentDelayMs = parentGroupDelayMs(allGroups, group.groupId);
+  return (
+    <div className="multiroom-group-structure">
+      {parentName !== null ? (
+        <p className="feature-description">{t("multiroom.parentGroup", { name: parentName })}</p>
+      ) : null}
+      {parentName !== null && parentDelayMs !== null ? (
+        <p className="feature-description">{t("multiroom.parentDelay", { ms: parentDelayMs })}</p>
+      ) : null}
+      <p className="feature-description">{t("multiroom.memberGroups")}</p>
+      {group.memberGroupIds.length === 0 ? (
+        <p className="feature-hint">{t("multiroom.memberGroupsNone")}</p>
+      ) : (
+        <ul className="multiroom-group-structure-list">
+          {group.memberGroupIds.map((id) => (
+            <li key={"g:" + id}>
+              {group.memberGroupNameById.get(id) ?? id}
+              <MemberGroupRelease
+                groupId={group.groupId}
+                memberGroupId={id}
+                releaseMemberGroup={releaseMemberGroup}
+              />
+              <MemberGroupMove
+                groupId={group.groupId}
+                memberGroupId={id}
+                targets={memberGroupMoveTargets(allGroups, group.groupId, id)}
+                storedDelayMs={memberGroupStoredDelayMs(group.memberDelays, id)}
+                moveMemberGroup={moveMemberGroup}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="feature-description">{t("multiroom.clockShape", { token: group.clockTopology })}</p>
+      <p className="feature-description">{t("multiroom.memberDelays")}</p>
+      {group.memberDelays.length === 0 ? (
+        <p className="feature-hint">{t("multiroom.memberDelaysNone")}</p>
+      ) : (
+        <ul className="multiroom-group-structure-list">
+          {group.memberDelays.map((d, i) => (
+            <li key={i + ":" + d.kind + ":" + d.memberId}>
+              {t("multiroom.memberDelayRow", {
+                kind: d.kind,
+                id: group.memberDelayNameByKey.get(memberDelayKey(d.kind, d.memberId)) ?? d.memberId,
+                ms: d.delayMs
+              })}
+              <MemberDelayControl
+                groupId={group.groupId}
+                kind={d.kind}
+                memberId={d.memberId}
+                label={group.memberDelayNameByKey.get(memberDelayKey(d.kind, d.memberId)) ?? d.memberId}
+                delayMs={d.delayMs}
+                setMemberDelay={setMemberDelay}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** Release for one listed member group: sends remove_member_group for it.
+ *  The member group stays; only its place in this group goes. A refusal is
+ *  shown beside the button. A line beside it says, before any release, that
+ *  the delay this group stored for that member group is dropped. */
+function MemberGroupRelease({
+  groupId,
+  memberGroupId,
+  releaseMemberGroup
+}: {
+  groupId: string;
+  memberGroupId: string;
+  releaseMemberGroup: (groupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+}) {
+  useLocale();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const release = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    const r = await releaseMemberGroup(groupId, memberGroupId);
+    setBusy(false);
+    if (!r.ok) setError(r.message);
+  };
+  return (
+    <span className="multiroom-member-group-release">
+      <button type="button" disabled={busy} onClick={() => void release()}>
+        {t("multiroom.releaseMemberGroup")}
+      </button>
+      <span className="feature-hint">{t("multiroom.releaseMemberGroupDropsDelay")}</span>
+      {error !== null ? <span className="multiroom-create-group-error">{error}</span> : null}
+    </span>
+  );
+}
+
+/** Move for one listed member group: sends move_member_group, which takes it
+ *  out of this group and into the group the operator chose. The choices are
+ *  the other groups except this group and the member group itself; a group
+ *  the steward would refuse is still offered, and the refusal is shown
+ *  beside Move. Move is off until a destination is chosen, and while busy.
+ *  A line beside it says, before any move, that the delay this group stored
+ *  for the moved group is dropped and the destination reads 0. Before the
+ *  select, the delay this group stores for it (memberGroupStoredDelayMs) is
+ *  shown; 0 when none is stored, and no number when two are. */
+function MemberGroupMove({
+  groupId,
+  memberGroupId,
+  targets,
+  storedDelayMs,
+  moveMemberGroup
+}: {
+  groupId: string;
+  memberGroupId: string;
+  targets: ReadonlyArray<GroupSummary>;
+  storedDelayMs: number | null;
+  moveMemberGroup: (groupId: string, toGroupId: string, memberGroupId: string) => Promise<GroupActionResult>;
+}) {
+  useLocale();
+  const [choice, setChoice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const toGroupId = memberGroupMoveTo(targets, choice, busy);
+  const move = async (): Promise<void> => {
+    if (toGroupId === null) return;
+    setBusy(true);
+    setError(null);
+    const r = await moveMemberGroup(groupId, toGroupId, memberGroupId);
+    setBusy(false);
+    if (!r.ok) setError(r.message);
+  };
+  return (
+    <span className="multiroom-member-group-move">
+      {storedDelayMs !== null ? <span className="feature-hint">{t("multiroom.memberGroupStoredDelay", { ms: storedDelayMs })}</span> : null}
+      <EvoSelect
+        ariaLabel={t("multiroom.moveMemberGroupTarget")}
+        value={choice}
+        disabled={busy || targets.length === 0}
+        options={[{ value: "", label: t("multiroom.moveMemberGroupChoose") }, ...targets.map((g) => ({ value: g.groupId, label: g.displayName.length > 0 ? g.displayName : g.groupId }))]}
+        onChange={setChoice}
+      />
+      <button type="button" disabled={toGroupId === null} onClick={() => void move()}>
+        {t("multiroom.moveMemberGroup")}
+      </button>
+      <span className="feature-hint">{t("multiroom.moveMemberGroupDropsDelay")}</span>
+      {error !== null ? <span className="multiroom-create-group-error">{error}</span> : null}
+    </span>
+  );
+}
+
+/** One number and Apply for one listed member's stored delay. Apply sends
+ *  set_member_delay only for a whole number from 0 through 2000 as typed;
+ *  anything else leaves Apply off. Nothing is clamped. The field is named
+ *  by label, the same name or id the row shows; memberId is what is sent.
+ *  On a group-kind row a line says this is the delay stored for that member
+ *  group. */
+function MemberDelayControl({
+  groupId,
+  kind,
+  memberId,
+  label,
+  delayMs,
+  setMemberDelay
+}: {
+  groupId: string;
+  kind: string;
+  memberId: string;
+  label: string;
+  delayMs: number;
+  setMemberDelay: (groupId: string, kind: string, memberId: string, draft: string) => Promise<GroupActionResult>;
+}) {
+  useLocale();
+  const [draft, setDraft] = useState(String(delayMs));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(String(delayMs));
+  }, [delayMs]);
+  const apply = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    const r = await setMemberDelay(groupId, kind, memberId, draft);
+    setBusy(false);
+    if (!r.ok) setError(r.message);
+  };
+  return (
+    <span className="multiroom-member-delay-control">
+      <input
+        type="number"
+        min={0}
+        max={MEMBER_DELAY_MAX_MS}
+        step={1}
+        value={draft}
+        disabled={busy}
+        aria-label={t("multiroom.memberDelayInput", { kind, id: label })}
+        onInput={(e) => setDraft((e.currentTarget as HTMLInputElement).value)}
+      />
+      <button
+        type="button"
+        disabled={busy || memberDelayPayload(groupId, kind, memberId, draft) === null}
+        onClick={() => void apply()}
+      >
+        {t("multiroom.memberDelayApply")}
+      </button>
+      {kind === "group" ? <span className="feature-hint">{t("multiroom.groupDelayIsStored")}</span> : null}
+      {error !== null ? <span className="multiroom-create-group-error">{error}</span> : null}
+    </span>
+  );
 }
 
 function LeaderMsControl({
@@ -2404,7 +2730,8 @@ interface CardListProps {
   Icon: ReturnType<DomainIconResolver>;
   onRenameLocalDevice: RenameLocalDevice;
   /** When set, each card renders a "Remove from group" affordance
-   *  that calls onRemoveFromGroup(env.id). Used inside the group
+   *  that calls onRemoveFromGroup(env.id), with a line beside it saying
+   *  the delay stored for this device is dropped. Used inside the group
    *  drill-down view. Omit for the domain overview. */
   onRemoveFromGroup?: (deviceId: string) => void;
   /** When set, each non-leader card renders a "Make leader"
@@ -2613,16 +2940,19 @@ function DeviceCardList({
               </button>
             ) : null}
             {onRemoveFromGroup !== undefined ? (
-              <button
-                type="button"
-                className="multiroom-remove-button"
-                onClick={() => onRemoveFromGroup(env.id)}
-                disabled={busy}
-                aria-label={t("multiroom.removeFromGroupAria", { name: env.displayName })}
-                title={t("multiroom.removeFromGroup")}
-              >
-                <UserMinus size={14} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="multiroom-remove-button"
+                  onClick={() => onRemoveFromGroup(env.id)}
+                  disabled={busy}
+                  aria-label={t("multiroom.removeFromGroupAria", { name: env.displayName })}
+                  title={t("multiroom.removeFromGroup")}
+                >
+                  <UserMinus size={14} />
+                </button>
+                <span className="feature-hint">{t("multiroom.removeMemberDropsDelay")}</span>
+              </>
             ) : null}
             {onJoinGroup !== undefined && env.groupRole === "solo" && !env.isRevoked ? (
               <button
@@ -2738,16 +3068,19 @@ function DeviceCardTiles({
               ) : null}
             </div>
             {onRemoveFromGroup !== undefined ? (
-              <button
-                type="button"
-                className="multiroom-remove-button multiroom-remove-button-tile"
-                onClick={() => onRemoveFromGroup(env.id)}
-                disabled={busy}
-                aria-label={t("multiroom.removeFromGroupAria", { name: env.displayName })}
-                title={t("multiroom.removeFromGroup")}
-              >
-                <UserMinus size={14} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="multiroom-remove-button multiroom-remove-button-tile"
+                  onClick={() => onRemoveFromGroup(env.id)}
+                  disabled={busy}
+                  aria-label={t("multiroom.removeFromGroupAria", { name: env.displayName })}
+                  title={t("multiroom.removeFromGroup")}
+                >
+                  <UserMinus size={14} />
+                </button>
+                <span className="feature-hint">{t("multiroom.removeMemberDropsDelay")}</span>
+              </>
             ) : null}
             {onJoinGroup !== undefined && env.groupRole === "solo" && !env.isRevoked ? (
               <button
