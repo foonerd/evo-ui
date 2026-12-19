@@ -68,16 +68,33 @@ log_ok "runtime cargo gate clean"
 # Gate 4: public-leak grep
 # -------------------------------------------------------------
 
+# The scan reads the private identifier list (the file named by
+# EVO_PRIVATE_IDENTIFIER_LIST) and fails without it. The control
+# runs first: a clean scan from an instrument not shown to report
+# is not evidence.
 log_step "Gate 4/5: scripts/preflight/check-public-leaks.sh"
 if [[ -x "${REPO_ROOT}/scripts/preflight/check-public-leaks.sh" ]]; then
+    if ! bash "${REPO_ROOT}/scripts/preflight/check-public-leaks-positive.sh"; then
+        log_fail "leak gate positive control failed"
+        exit 1
+    fi
     if ! bash "${REPO_ROOT}/scripts/preflight/check-public-leaks.sh"; then
         log_fail "leak gate hit"
+        exit 1
+    fi
+    if ! bash "${REPO_ROOT}/scripts/release/test-promote-private-list.sh"; then
+        log_fail "promote private-list fixture failed"
+        exit 1
+    fi
+    if ! bash "${REPO_ROOT}/scripts/release/test-check-release-commits.sh"; then
+        log_fail "release-commit check fixture failed"
         exit 1
     fi
 else
     log_fail "scripts/preflight/check-public-leaks.sh missing"
     exit 1
 fi
+log_ok "leak gate proved and clean"
 
 # -------------------------------------------------------------
 # Gate 5: validate-evo-core-prereq

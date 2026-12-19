@@ -17,36 +17,78 @@
 #      than the doc that ratified it.
 #
 #   2. Internal-org identifiers (`framework delivery group`,
-#      `UI team`, `delivery group`). Source should describe the
-#      framework's current behaviour, not which agent / group
-#      authored which change.
+#      `UI team`, `delivery group`) and engineering-side roles.
+#      Source should describe the framework's current behaviour,
+#      not which agent / group authored or holds which change.
 #
 #   3. Release-version strings (`v0.1.13`, `0.1.13-RC`, etc.).
 #      Source code is version-agnostic. Version pinning lives in
 #      `Cargo.toml` / `package.json`, not in comments.
 #
-#   4. Specific operator-rig identifiers — IPs, hostnames,
-#      service users. The framework's behaviour is generic; the
-#      validation rig's particulars are operational artefacts
-#      that live in evidence files, not in shipped source.
-#
-#   5. Chunk identifiers (`(S5a)`, `(U1)`, `chunk-NN`,
+#   4. Chunk identifiers (`(S5a)`, `(U1)`, `chunk-NN`,
 #      `wave-N`). These are release-engineering narrative
 #      markers, not framework primitives.
 #
-#   6. Deferral language (`defer`, `deferral`, `postpone`,
+#   5. Deferral language (`defer`, `deferral`, `postpone`,
 #      `follow-on release`, `backlog`, `future release`).
 #      Scope is a wall; "we will do this later" never appears in
 #      shipped source. Either it's in scope and we did it, or
 #      it's out of scope and the source doesn't mention it.
 #
+# Private identifiers are a second class, and none of them is
+# written here: the addresses, host names, accounts and network
+# names of the infrastructure a release is validated on, and
+# maintainer names and contact details. A gate that spells them out
+# publishes them. They are read from the private identifier list
+# (see private-identifiers.sh) and looked for in every file of the
+# tree, whatever its directory, the guard scripts included, and in
+# the path names. A release step that cannot read the list fails.
+#
+# Usage:
+#   check-public-leaks.sh [--public-classes-only]
+#
+# --public-classes-only skips the private classes and says so in the
+# verdict. It is for a checkout that cannot hold the private list,
+# such as a contributor's clone of the public repository. No release
+# step passes it.
+#
 # Exits 0 when clean. Exits 1 with a punch list when any pattern
-# matches.
+# matches, when the private identifier list cannot be read, or when
+# the tree holds no file to read. Exits 2 on a usage error.
 
 set -eo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
+
+# The name the private identifier list knows this repository by.
+GATE_REPO="evo-ui"
+
+# shellcheck source=scripts/preflight/private-identifiers.sh
+source "${REPO_ROOT}/scripts/preflight/private-identifiers.sh"
+
+PUBLIC_ONLY=0
+case "${1:-}" in
+    "") ;;
+    --public-classes-only) PUBLIC_ONLY=1 ;;
+    *)
+        echo "usage: check-public-leaks.sh [--public-classes-only]" >&2
+        exit 2
+        ;;
+esac
+
+# The private classes are read before anything is scanned: a release
+# step that cannot read them has no business reporting on the rest.
+PRIVATE_LABELS=()
+PRIVATE_PATTERNS=()
+if [[ ${PUBLIC_ONLY} -eq 0 ]]; then
+    if ! load_private_identifiers "${GATE_REPO}"; then
+        echo "public-leak check: FAILED, the private identifier list could not be read." >&2
+        echo "Every release step reads it. --public-classes-only is for a checkout" >&2
+        echo "that cannot hold the list, and proves the journal-voice classes only." >&2
+        exit 1
+    fi
+fi
 
 SCAN_PATHS=(
     "apps/evo-ui-shell/src"
@@ -58,8 +100,7 @@ SCAN_PATHS=(
     "scripts"
 )
 
-FAIL=0
-PUNCH_LIST=""
+declare -a FAILURES=()
 
 scan_pattern() {
     local label="$1"
@@ -77,8 +118,9 @@ scan_pattern() {
             grep -vE "scripts/preflight/check-public-leaks(-positive)?\.sh:" | \
             grep -vE "${exclusion_egrep}" || true)"
     if [[ -n "${hits}" ]]; then
-        FAIL=1
-        PUNCH_LIST+="=== ${label} ===\n${hits}\n\n"
+        FAILURES+=("=== ${label} ===")
+        FAILURES+=("${hits}")
+        FAILURES+=("")
     fi
 }
 
@@ -104,14 +146,17 @@ scan_pattern "Internal-org identifiers" \
     '(framework delivery group|UI team|delivery group)' \
     '/node_modules/|/dist/'
 
+# 2b. Engineering-side roles. A role of the engineering process is
+# not something a reader of the shipped source can address; say who
+# maintains the thing in terms the reader has ("the maintainers").
+scan_pattern "Engineering-side roles" \
+    'Engineering Authority' \
+    '/node_modules/|/dist/'
+
 # 3. Release-version strings.
 scan_pattern "Release-version strings" 'v?0\.1\.[0-9]+\b'
 
-# 4. Rig identifiers.
-scan_pattern "Rig identifiers (IPs / hostnames / users)" \
-    '(192\.0\.2\.[0-9]+|evouser|rig-one|rig-two|rig-three|[Ii][Nn][Tt][Rr][Aa][Nn][Ee][Tt]|[Ee]xamplenet|example\.lan|EXAMPLEHOST)'
-
-# 5. Chunk / wave / phase / track identifiers.
+# 4. Chunk / wave / phase / track identifiers.
 #
 # The numeric+suffix-letter forms ("Wave 2C", "Track 4N",
 # "Chunk 3a") are common in the engineering journal. The
@@ -123,25 +168,12 @@ scan_pattern "Chunk / wave / phase / track identifiers" \
     '(\(S[0-9][a-z]?\)|\(U[0-9]\)|\bchunk-[0-9]+\b|\bwave-[0-9]+\b|\bChunk [0-9]+[A-Za-z]?\b|\bWave [0-9]+[A-Za-z]?\b|\bPhase [0-9]+\b|\bTrack [0-9]+[A-Za-z]?\b)' \
     'IMPLEMENTATION_CHUNK_'
 
-# 6. Deferral language.
+# 5. Deferral language.
 scan_pattern "Deferral language" \
     '\b(defer|deferral|deferred|postpone|postponed|follow-on (release|cycle)|backlog|future release|future cycle)\b' \
     '/node_modules/'
 
-# 7. Real-name attributions.
-#
-# The project's canonical copyright / license / commit-
-# attribution name is "Just a Nerd". Source comments must not
-# carry the real first name or email prefix that git config
-# happens to hold — those are operational artefacts that don't
-# belong in shipped source. Rewrite each hit to describe the
-# constraint or decision directly (e.g. "locked 2026-07-13")
-# rather than the person who ratified it.
-scan_pattern "Real-name attributions" \
-    '\b(Maintainer|maintainer)\b' \
-    '/node_modules/|/dist/'
-
-# 8. Engineering-tier repository names.
+# 6. Engineering-tier repository names.
 #
 # Names of private engineering-tier repositories (evo-internal,
 # evo-core-eng, evo-device-audio-eng, and the ui-eng repo itself)
@@ -157,8 +189,54 @@ scan_pattern "Engineering-tier repository names" \
     '\b(evo-internal|evo-core-eng|evo-device-audio-eng|evo-ui-eng)\b' \
     '/node_modules/|/dist/'
 
-if [[ "${FAIL}" -ne 0 ]]; then
-    printf '%b' "${PUNCH_LIST}"
+# Private identifiers: every file of the tree. In a git checkout
+# that is every committed path; in a plain directory, such as the
+# staging tree a promote extracts from the tag, every file found
+# there. Which of the two this is is decided by whether this
+# directory is the top of a git checkout, never by whether a listing
+# came back empty: an empty listing is a failure, not a pass.
+ALL_FILES=()
+if [[ ${PUBLIC_ONLY} -eq 0 ]]; then
+    top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -n "${top}" && "$(cd "${top}" && pwd -P)" == "$(pwd -P)" ]]; then
+        SUBJECT="committed paths"
+        mapfile -d '' -t ALL_FILES < <(git ls-files -z)
+    else
+        SUBJECT="files"
+        mapfile -d '' -t ALL_FILES < <(find . -name .git -prune -o -type f -print0 \
+            | sed -z 's#^\./##' | sort -z)
+    fi
+    if [[ ${#ALL_FILES[@]} -eq 0 ]]; then
+        echo "public-leak check: FAILED, no file to scan (${SUBJECT})." >&2
+        echo "A gate that read nothing has shown nothing." >&2
+        exit 1
+    fi
+fi
+
+scan_private() {
+    local label="$1" pattern="$2" hits names
+    hits=$(printf '%s\0' "${ALL_FILES[@]}" \
+        | xargs -0 grep -HnIE -- "${pattern}" 2>/dev/null || true)
+    # The path names themselves: a published tree publishes them too.
+    names=$(printf '%s\n' "${ALL_FILES[@]}" | grep -E -- "${pattern}" || true)
+    if [[ -n "${names}" ]]; then
+        names=$(printf '%s\n' "${names}" | sed 's/^/(path name) /')
+        hits="${hits:+${hits}
+}${names}"
+    fi
+    if [[ -n "${hits}" ]]; then
+        FAILURES+=("=== ${label} ===")
+        FAILURES+=("${hits}")
+        FAILURES+=("")
+    fi
+}
+
+for i in "${!PRIVATE_PATTERNS[@]}"; do
+    scan_private "${PRIVATE_LABELS[$i]}" "${PRIVATE_PATTERNS[$i]}"
+done
+
+if [[ ${#FAILURES[@]} -gt 0 ]]; then
+    printf '%s\n' "${FAILURES[@]}"
     echo
     echo "FAIL: public-leak patterns detected. Rewrite each comment"
     echo "      to describe the constraint directly, then re-run this"
@@ -166,5 +244,9 @@ if [[ "${FAIL}" -ne 0 ]]; then
     exit 1
 fi
 
-echo "OK: public-leak scan clean across ${SCAN_PATHS[*]}"
+if [[ ${PUBLIC_ONLY} -eq 1 ]]; then
+    echo "OK: public-leak scan clean across ${SCAN_PATHS[*]} (private identifier list not read: journal-voice classes only)"
+else
+    echo "OK: public-leak scan clean across ${SCAN_PATHS[*]}; ${#PRIVATE_PATTERNS[@]} private identifier classes read over ${#ALL_FILES[@]} ${SUBJECT}"
+fi
 exit 0
